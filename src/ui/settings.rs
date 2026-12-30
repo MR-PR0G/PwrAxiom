@@ -199,6 +199,19 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
 
     // ---- 1. Appearance ----
     let appearance_card = build_card_container("Appearance");
+    let active_color = config::load_theme();
+    let active_name = THEME_COLORS
+        .iter()
+        .find(|t| t.color.eq_ignore_ascii_case(&active_color))
+        .map(|t| t.name)
+        .unwrap_or("Custom");
+    let theme_name_lbl = Label::builder()
+        .label(format!("Active Theme: {}", active_name))
+        .css_classes(["auth-sub"])
+        .halign(Align::Start)
+        .build();
+    appearance_card.append(&theme_name_lbl);
+
     let theme_flow = FlowBox::new();
     theme_flow.set_valign(Align::Center);
     theme_flow.set_halign(Align::Center);
@@ -207,14 +220,14 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
     theme_flow.set_row_spacing(4);
     theme_flow.set_column_spacing(4);
 
-    let active_color = config::load_theme();
     let color_buttons_registry: Rc<RefCell<Vec<(String, Button)>>> =
         Rc::new(RefCell::new(Vec::new()));
 
     for theme in THEME_COLORS {
         let color = theme.color;
+        let name = theme.name;
         let btn = Button::new();
-        btn.set_tooltip_text(Some(theme.name));
+        btn.set_tooltip_text(Some(name));
         btn.add_css_class("theme-circle");
         if color.eq_ignore_ascii_case(&active_color) {
             btn.add_css_class("active-theme-circle");
@@ -231,8 +244,9 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
 
         let color_clone = color.to_string();
         let registry_weak = Rc::downgrade(&color_buttons_registry);
-        btn.connect_clicked(move |_| {
+        btn.connect_clicked(clone!(@weak theme_name_lbl => move |_| {
             apply_theme(&color_clone);
+            theme_name_lbl.set_label(&format!("Active Theme: {}", name));
             if let Some(registry_rc) = registry_weak.upgrade() {
                 for (c_val, b_instance) in registry_rc.borrow().iter() {
                     if c_val.eq_ignore_ascii_case(&color_clone) {
@@ -242,7 +256,7 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
                     }
                 }
             }
-        });
+        }));
         theme_flow.insert(&btn, -1);
         color_buttons_registry
             .borrow_mut()
@@ -319,8 +333,51 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
     ));
     scroll_content.append(&daemon_card);
 
-    // ---- 3. System Safety ----
+    // ---- 3. Hardware & Tools Check ----
+    let tools_card = build_card_container("Hardware & Tools Check");
+    for tool in [
+        "powerprofilesctl",
+        "nvidia-smi",
+        "iw",
+        "cpupower",
+        "sensors",
+        "pkexec",
+        "pwraxiom-helper",
+    ] {
+        let installed = Command::new("which")
+            .arg(tool)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        let badge = Label::builder()
+            .label(if installed { "Installed" } else { "Missing" })
+            .css_classes([if installed { "tool-ok" } else { "tool-missing" }])
+            .build();
+        tools_card.append(&create_row(tool, &badge));
+    }
+    scroll_content.append(&tools_card);
+
+    // ---- 4. System Safety & Baseline ----
     let safety_card = build_card_container("System Safety");
+    let baseline_desc = match crate::backend::snapshot::load() {
+        Some(b) => format!(
+            "Saved: gov={}, epp={}, aspm={}",
+            b.governor.as_deref().unwrap_or("—"),
+            b.epp.as_deref().unwrap_or("—"),
+            b.aspm_policy.as_deref().unwrap_or("—")
+        ),
+        None => "No baseline snapshot saved yet (captured on first profile apply).".to_string(),
+    };
+    safety_card.append(
+        &Label::builder()
+            .label(baseline_desc)
+            .css_classes(["auth-sub"])
+            .halign(Align::Start)
+            .wrap(true)
+            .build(),
+    );
     let restore_btn = Button::builder()
         .label("Restore Baseline")
         .css_classes(["git-btn"])

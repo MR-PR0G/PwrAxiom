@@ -1,7 +1,7 @@
 use glib::clone;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box, Button, Label, Orientation, PasswordEntry, PolicyType, ProgressBar, Scale,
+    Align, Box, Button, Label, Orientation, PasswordEntry, PolicyType, ProgressBar,
     ScrolledWindow, Window,
 };
 use std::cell::RefCell;
@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::backend::{ApplyError, BackendManager, Profile};
 use crate::config;
-use crate::ui::custom_setup;
+use crate::ui::{custom_setup, spotlight};
 
 thread_local! {
     static ACTIVE_BUTTON: RefCell<Option<Button>> = const { RefCell::new(None) };
@@ -70,11 +70,24 @@ fn open_info_dialog(parent_win: Option<&Window>, title: &str, text: &str) {
 fn mark_button_active(btn: &Button) {
     ACTIVE_BUTTON.with(|cell| {
         if let Some(old_btn) = cell.borrow_mut().take() {
-            old_btn.remove_css_class("rail-segment-active");
+            old_btn.remove_css_class("mode-btn-active");
         }
-        btn.add_css_class("rail-segment-active");
+        btn.add_css_class("mode-btn-active");
         *cell.borrow_mut() = Some(btn.clone());
     });
+}
+
+fn setup_magnetic_button(btn: &Button) {
+    let btn_weak = btn.downgrade();
+    spotlight::apply(
+        btn,
+        std::boxed::Box::new(move || {
+            btn_weak
+                .upgrade()
+                .map(|b| ACTIVE_BUTTON.with(|cell| cell.borrow().as_ref() == Some(&b)))
+                .unwrap_or(false)
+        }),
+    );
 }
 
 /// Modern glass-themed confirmation dialog displaying exact `before → after`
@@ -415,15 +428,6 @@ fn profile_index(profile: Profile) -> usize {
     }
 }
 
-fn index_to_profile(idx: usize) -> Profile {
-    match idx {
-        0 => Profile::UltraSave,
-        1 => Profile::Save,
-        3 => Profile::Performance,
-        _ => Profile::Balanced,
-    }
-}
-
 fn profile_meta(profile: Profile) -> (&'static str, &'static str) {
     match profile {
         Profile::UltraSave => (
@@ -449,188 +453,71 @@ fn profile_meta(profile: Profile) -> (&'static str, &'static str) {
     }
 }
 
-fn profile_caption(profile: Profile) -> &'static str {
-    match profile {
-        Profile::UltraSave => "Ultra Save — 45% CPU cap, Turbo off, deep bus & iGPU power saving",
-        Profile::Save => "Save — 75% CPU cap, power-efficiency EPP, USB/Wi-Fi saving",
-        Profile::Balanced => "Balanced — Adaptive dynamic scaling across CPU, GPU, and I/O",
-        Profile::Performance => "Performance — Full clocks, Turbo on, low-latency throughput",
-        Profile::Custom => "Custom Setup — User-defined safety-bounded hardware overrides",
-    }
-}
-
-fn custom_summary_text() -> String {
-    let cfg = config::load_custom_config();
-    let gov = cfg.governor.as_deref().unwrap_or("keep");
-    let boost = if cfg.turbo_enabled { "on" } else { "off" };
-    format!(
-        "Governor: {}  •  Max Freq: {}%  •  Boost: {}  •  ASPM: {}",
-        gov,
-        cfg.max_freq_pct,
-        boost,
-        cfg.aspm_policy.as_deref().unwrap_or("keep")
-    )
-}
-
 pub fn create() -> Box {
     let main_vbox = Box::new(Orientation::Vertical, 12);
-    main_vbox.set_halign(Align::Center);
-    main_vbox.set_margin_top(6);
+    main_vbox.set_halign(Align::Fill);
+    main_vbox.set_hexpand(true);
+    main_vbox.set_margin_top(4);
 
-    // ---- 1. Smooth Draggable 4-Mode Power Rail ----
-    let rail = Box::new(Orientation::Vertical, 10);
-    rail.add_css_class("profile-rail");
-    rail.set_halign(Align::Center);
+    // ---- 1. Unified 3D Tactile 4-Mode Dock with Magnetic Hover ----
+    let dock = Box::new(Orientation::Horizontal, 14);
+    dock.add_css_class("mode-dock");
+    dock.set_homogeneous(true);
+    dock.set_hexpand(true);
 
     let saved = config::load_profile();
-    let slider = Scale::with_range(Orientation::Horizontal, 0.0, 3.0, 1.0);
-    slider.add_css_class("profile-slider");
-    slider.set_draw_value(false);
-    slider.set_hexpand(true);
-    slider.set_value(profile_index(saved) as f64);
-    for i in 0..=3 {
-        slider.add_mark(i as f64, gtk4::PositionType::Bottom, None);
-    }
-
-    let labels_row = Box::new(Orientation::Horizontal, 8);
-    labels_row.set_homogeneous(true);
 
     let btn_ultra_save = Button::builder()
         .label("Ultra Save")
-        .css_classes(["rail-segment"])
+        .css_classes(["mode-btn"])
         .focusable(false)
         .build();
     let btn_save = Button::builder()
         .label("Save")
-        .css_classes(["rail-segment"])
+        .css_classes(["mode-btn"])
         .focusable(false)
         .build();
     let btn_balanced = Button::builder()
         .label("Balanced")
-        .css_classes(["rail-segment"])
+        .css_classes(["mode-btn"])
         .focusable(false)
         .build();
     let btn_perf = Button::builder()
         .label("Performance")
-        .css_classes(["rail-segment"])
+        .css_classes(["mode-btn"])
         .focusable(false)
         .build();
 
-    labels_row.append(&btn_ultra_save);
-    labels_row.append(&btn_save);
-    labels_row.append(&btn_balanced);
-    labels_row.append(&btn_perf);
-
-    let caption_lbl = Label::builder()
-        .label(profile_caption(saved))
-        .css_classes(["rail-caption"])
-        .halign(Align::Center)
-        .build();
-
-    rail.append(&slider);
-    rail.append(&labels_row);
-    rail.append(&caption_lbl);
-
-    let rail_btns = [
-        btn_ultra_save.clone(),
-        btn_save.clone(),
-        btn_balanced.clone(),
-        btn_perf.clone(),
+    let dock_btns = [
+        (btn_ultra_save.clone(), Profile::UltraSave),
+        (btn_save.clone(), Profile::Save),
+        (btn_balanced.clone(), Profile::Balanced),
+        (btn_perf.clone(), Profile::Performance),
     ];
 
+    for (btn, profile) in &dock_btns {
+        setup_magnetic_button(btn);
+        let (title, desc) = profile_meta(*profile);
+        let prof = *profile;
+        btn.connect_clicked(clone!(@weak main_vbox, @strong btn => move |_| {
+            open_confirm_profile_dialog(&main_vbox, &btn, title, desc, prof);
+        }));
+        dock.append(btn);
+    }
+
     if saved != Profile::Custom {
-        mark_button_active(&rail_btns[profile_index(saved)]);
+        mark_button_active(&dock_btns[profile_index(saved)].0);
     }
 
-    // Handle clicking any of the 4 labels on the rail.
-    for (idx, btn) in rail_btns.iter().enumerate() {
-        let profile = index_to_profile(idx);
-        let (title, desc) = profile_meta(profile);
-        btn.connect_clicked(clone!(
-            @weak main_vbox, @weak slider, @weak caption_lbl, @strong btn => move |_| {
-                slider.set_value(idx as f64);
-                caption_lbl.set_label(profile_caption(profile));
-                open_confirm_profile_dialog(&main_vbox, &btn, title, desc, profile);
-            }
-        ));
-    }
+    // ---- 2. Always-Visible Inline Custom Setup Panel ----
+    let parent_for_custom = main_vbox.clone();
+    let custom_marker_btn = Button::new();
+    let custom_panel = custom_setup::build_inline_panel(move || {
+        let (title, desc) = profile_meta(Profile::Custom);
+        open_confirm_profile_dialog(&parent_for_custom, &custom_marker_btn, title, desc, Profile::Custom);
+    });
 
-    // Handle dragging the slider thumb smoothly across the 4 stops.
-    slider.connect_change_value(clone!(
-        @weak main_vbox, @weak caption_lbl, @strong rail_btns => @default-return glib::Propagation::Proceed, move |_s, _scroll, val| {
-            let idx = val.round().clamp(0.0, 3.0) as usize;
-            let profile = index_to_profile(idx);
-            let (title, desc) = profile_meta(profile);
-            caption_lbl.set_label(profile_caption(profile));
-            open_confirm_profile_dialog(&main_vbox, &rail_btns[idx], title, desc, profile);
-            glib::Propagation::Proceed
-        }
-    ));
-
-    // ---- 2. Dedicated Custom Setup Card underneath the rail ----
-    let custom_card = Box::new(Orientation::Horizontal, 16);
-    custom_card.add_css_class("custom-inline-card");
-    custom_card.set_halign(Align::Center);
-
-    let custom_left = Box::new(Orientation::Vertical, 3);
-    custom_left.set_hexpand(true);
-    let custom_title = Label::builder()
-        .label("CUSTOM SETUP")
-        .css_classes(["cpu-brand"])
-        .halign(Align::Start)
-        .build();
-    let custom_summary = Label::builder()
-        .label(custom_summary_text())
-        .css_classes(["auth-sub"])
-        .halign(Align::Start)
-        .build();
-    custom_left.append(&custom_title);
-    custom_left.append(&custom_summary);
-
-    let btn_configure_custom = Button::builder()
-        .label("Configure")
-        .css_classes(["git-btn"])
-        .valign(Align::Center)
-        .build();
-    let btn_apply_custom = Button::builder()
-        .label("Apply Custom")
-        .css_classes(["boost-btn-style"])
-        .valign(Align::Center)
-        .build();
-
-    if saved == Profile::Custom {
-        mark_button_active(&btn_apply_custom);
-    }
-
-    btn_configure_custom.connect_clicked(clone!(
-        @weak main_vbox, @weak caption_lbl, @weak custom_summary, @strong btn_apply_custom => move |_| {
-            let root_w = main_vbox.root().and_then(|r| r.downcast::<Window>().ok());
-            let parent_clone = main_vbox.clone();
-            let btn_clone = btn_apply_custom.clone();
-            let cap_clone = caption_lbl.clone();
-            let sum_clone = custom_summary.clone();
-            custom_setup::open(root_w.as_ref(), move || {
-                sum_clone.set_label(&custom_summary_text());
-                cap_clone.set_label(profile_caption(Profile::Custom));
-                let (title, desc) = profile_meta(Profile::Custom);
-                open_confirm_profile_dialog(&parent_clone, &btn_clone, title, desc, Profile::Custom);
-            });
-        }
-    ));
-
-    btn_apply_custom.connect_clicked(clone!(
-        @weak main_vbox, @weak caption_lbl, @strong btn_apply_custom => move |_| {
-            caption_lbl.set_label(profile_caption(Profile::Custom));
-            let (title, desc) = profile_meta(Profile::Custom);
-            open_confirm_profile_dialog(&main_vbox, &btn_apply_custom, title, desc, Profile::Custom);
-        }
-    ));
-
-    custom_card.append(&custom_left);
-    custom_card.append(&btn_configure_custom);
-    custom_card.append(&btn_apply_custom);
-
-    main_vbox.append(&rail);
-    main_vbox.append(&custom_card);
+    main_vbox.append(&dock);
+    main_vbox.append(&custom_panel);
     main_vbox
 }

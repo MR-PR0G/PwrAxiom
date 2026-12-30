@@ -196,73 +196,77 @@ window {
     color: #ffffff;
 }
 
-/* ================= MODERN DRAGGABLE 4-MODE RAIL ================= */
-.profile-rail {
-    background-color: rgba(14, 14, 20, 0.92);
+/* ================= 3D TACTILE 4-MODE DOCK ================= */
+.mode-dock {
+    background: linear-gradient(180deg, rgba(22, 24, 32, 0.90) 0%, rgba(12, 13, 18, 0.95) 100%);
     border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 22px;
-    padding: 14px 22px 12px 22px;
-    min-width: 720px;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+    border-top-color: rgba(255, 255, 255, 0.14);
+    border-radius: 24px;
+    padding: 12px 14px;
+    min-width: 830px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
-.profile-slider trough {
-    background-color: rgba(255, 255, 255, 0.10);
-    border-radius: 8px;
-    min-height: 10px;
-}
-
-.profile-slider highlight {
-    background-color: @primary_color;
-    border-radius: 8px;
-}
-
-.profile-slider slider {
-    background-color: #ffffff;
-    border: 3px solid @primary_color;
-    border-radius: 50%;
-    min-width: 22px;
-    min-height: 22px;
-    box-shadow: 0 0 14px @secondary_color;
-    transition: box-shadow 0.2s ease;
-}
-
-.profile-slider slider:hover {
-    box-shadow: 0 0 22px @primary_color;
-}
-
-.rail-segment {
-    min-width: 140px;
-    min-height: 36px;
-    background-image: none;
-    background-color: transparent;
-    border: 1px solid transparent;
-    border-radius: 12px;
-    color: #94a3b8;
+.mode-btn {
+    min-height: 58px;
+    background: linear-gradient(180deg, rgba(36, 40, 52, 0.92) 0%, rgba(19, 21, 28, 0.96) 100%);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-top-color: rgba(255, 255, 255, 0.18);
+    border-bottom-color: rgba(0, 0, 0, 0.65);
+    border-radius: 16px;
+    color: #dbe3ee;
     font-weight: 700;
-    font-size: 13px;
-    padding: 4px 12px;
-    transition: background-color 0.2s ease, color 0.2s ease;
+    font-size: 14px;
+    padding: 10px 18px;
+    box-shadow: 0 6px 14px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.10);
+    transition: border-color 0.22s ease, box-shadow 0.22s ease, color 0.22s ease, background 0.22s ease;
 }
 
-.rail-segment:hover {
-    background-color: rgba(255, 255, 255, 0.06);
+.mode-btn:hover {
     color: #ffffff;
+    border-color: @secondary_color;
+    border-top-color: @primary_color;
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.52), 0 0 18px @secondary_color, inset 0 1px 0 rgba(255, 255, 255, 0.18);
 }
 
-.rail-segment-active {
-    background-image: none;
-    background-color: alpha(@primary_color, 0.18);
-    color: @primary_color;
-    border: 1px solid @primary_color;
+.mode-btn-active {
+    background: linear-gradient(180deg, alpha(@primary_color, 0.26) 0%, alpha(@primary_color, 0.10) 100%);
+    border: 1.5px solid @primary_color;
+    color: #ffffff;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5), 0 0 24px @secondary_color, inset 0 1px 0 rgba(255, 255, 255, 0.22);
 }
 
-.custom-inline-card {
-    background-color: rgba(14, 14, 20, 0.88);
+.mode-btn-active:hover {
+    border-color: #ffffff;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55), 0 0 28px @secondary_color, inset 0 1px 0 rgba(255, 255, 255, 0.28);
+}
+
+.custom-inline-panel {
+    background: linear-gradient(180deg, rgba(20, 22, 28, 0.90) 0%, rgba(12, 13, 18, 0.96) 100%);
     border: 1px solid @secondary_color;
-    border-radius: 18px;
-    padding: 12px 20px;
-    min-width: 720px;
+    border-radius: 22px;
+    padding: 16px 20px;
+    min-width: 830px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+}
+
+.custom-col-card {
+    background-color: rgba(0, 0, 0, 0.22);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 14px;
+    padding: 12px 14px;
+}
+
+.tool-ok {
+    color: #2ed573;
+    font-weight: 700;
+    font-size: 11px;
+}
+
+.tool-missing {
+    color: #f59e0b;
+    font-weight: 600;
+    font-size: 11px;
 }
 
 .daemon-status-on {
