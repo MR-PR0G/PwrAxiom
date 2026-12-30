@@ -196,27 +196,53 @@ window {
     color: #ffffff;
 }
 
-/* ================= MODERN PROFILE RAIL (SEGMENTED SWITCHER) ================= */
+/* ================= MODERN DRAGGABLE 4-MODE RAIL ================= */
 .profile-rail {
     background-color: rgba(14, 14, 20, 0.92);
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 22px;
-    padding: 6px;
+    padding: 14px 22px 12px 22px;
+    min-width: 720px;
     box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
 }
 
+.profile-slider trough {
+    background-color: rgba(255, 255, 255, 0.10);
+    border-radius: 8px;
+    min-height: 10px;
+}
+
+.profile-slider highlight {
+    background-color: @primary_color;
+    border-radius: 8px;
+}
+
+.profile-slider slider {
+    background-color: #ffffff;
+    border: 3px solid @primary_color;
+    border-radius: 50%;
+    min-width: 22px;
+    min-height: 22px;
+    box-shadow: 0 0 14px @secondary_color;
+    transition: box-shadow 0.2s ease;
+}
+
+.profile-slider slider:hover {
+    box-shadow: 0 0 22px @primary_color;
+}
+
 .rail-segment {
-    min-width: 142px;
-    min-height: 48px;
+    min-width: 140px;
+    min-height: 36px;
     background-image: none;
     background-color: transparent;
     border: 1px solid transparent;
-    border-radius: 16px;
-    color: #cbd5e1;
+    border-radius: 12px;
+    color: #94a3b8;
     font-weight: 700;
     font-size: 13px;
-    padding: 6px 14px;
-    transition: background-color 0.22s ease, color 0.22s ease, box-shadow 0.22s ease, border-color 0.22s ease;
+    padding: 4px 12px;
+    transition: background-color 0.2s ease, color 0.2s ease;
 }
 
 .rail-segment:hover {
@@ -226,17 +252,29 @@ window {
 
 .rail-segment-active {
     background-image: none;
-    background-color: @primary_color;
-    color: #05070a;
+    background-color: alpha(@primary_color, 0.18);
+    color: @primary_color;
     border: 1px solid @primary_color;
-    box-shadow: 0 0 20px @secondary_color, 0 4px 14px rgba(0, 0, 0, 0.4);
 }
 
-.rail-segment-active:hover {
-    background-color: @primary_color;
-    color: #05070a;
-    border-color: #ffffff;
-    box-shadow: 0 0 26px @secondary_color, 0 4px 16px rgba(0, 0, 0, 0.45);
+.custom-inline-card {
+    background-color: rgba(14, 14, 20, 0.88);
+    border: 1px solid @secondary_color;
+    border-radius: 18px;
+    padding: 12px 20px;
+    min-width: 720px;
+}
+
+.daemon-status-on {
+    color: #2ed573;
+    font-weight: 700;
+    font-size: 12px;
+}
+
+.daemon-status-off {
+    color: #94a3b8;
+    font-weight: 600;
+    font-size: 12px;
 }
 
 .rail-caption {

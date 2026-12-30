@@ -2,7 +2,7 @@ use glib::clone;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box as GtkBox, Button, CenterBox, FlowBox, Label, Orientation, PolicyType, ProgressBar,
-    Revealer, RevealerTransitionType, ScrolledWindow, SelectionMode, ToggleButton, Window,
+    ScrolledWindow, SelectionMode, Window,
 };
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -1283,38 +1283,26 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
         .hexpand(true)
         .build();
 
-    let toggle_btn = ToggleButton::builder()
+    let settings_btn = Button::builder()
         .halign(Align::End)
-        .tooltip_text("Settings & Theme")
+        .tooltip_text("Settings & Daemons")
         .css_classes(["settings-corner-btn"])
         .icon_name("preferences-system-symbolic")
         .build();
 
+    settings_btn.connect_clicked(|btn| {
+        let root_w = btn.root().and_then(|r| r.downcast::<Window>().ok());
+        let open_dialog_hook: settings::DialogFn =
+            std::boxed::Box::new(move |parent: Option<&Window>, title: &str, text: &str| {
+                open_generic_info_dialog(parent, title, text);
+            });
+        settings::open_settings_dialog(root_w.as_ref(), open_dialog_hook);
+    });
+
     header_bar.append(&header_title);
-    header_bar.append(&toggle_btn);
-
-    let revealer = Revealer::builder()
-        .transition_type(RevealerTransitionType::SlideDown)
-        .transition_duration(300)
-        .margin_top(4)
-        .margin_bottom(10)
-        .build();
-
-    let open_dialog_hook: settings::DialogFn =
-        std::boxed::Box::new(move |parent: Option<&Window>, title: &str, text: &str| {
-            open_generic_info_dialog(parent, title, text);
-        });
-
-    let settings_view = settings::build_settings_panel(open_dialog_hook);
-    revealer.set_child(Some(&settings_view));
-
-    toggle_btn.connect_toggled(clone!(@weak revealer => move |btn| {
-        let is_active = btn.is_active();
-        revealer.set_reveal_child(is_active);
-    }));
+    header_bar.append(&settings_btn);
 
     container.append(&header_bar);
-    container.append(&revealer);
     container.append(&main_box);
 
     container

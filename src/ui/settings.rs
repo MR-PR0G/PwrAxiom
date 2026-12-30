@@ -6,9 +6,11 @@ use gtk4::{
 };
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
+use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
 
+use crate::backend::{ApplyError, BackendManager};
 use crate::config;
 
 pub type StdBox<T> = std::boxed::Box<T>;
@@ -21,7 +23,7 @@ pub const PROJECT_DESCRIPTION: &str =
 pub const GITHUB_URL: &str = "https://github.com/MR-PR0G/PwrAxiom";
 
 const GAP_SMALL: i32 = 8;
-const GAP_LARGE: i32 = 24;
+const GAP_LARGE: i32 = 16;
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 struct GitHubRelease {
@@ -52,8 +54,6 @@ thread_local! {
     static THEME_PROVIDER: RefCell<Option<CssProvider>> = const { RefCell::new(None) };
 }
 
-/// Applies the given hex accent color using a single reusable GTK4 CssProvider
-/// so repeated theme switches never leak providers onto the display.
 pub fn apply_theme(base_color: &str) {
     let color = if config::is_valid_hex_color(base_color) {
         base_color.trim()
@@ -91,11 +91,44 @@ pub fn load_saved_theme() {
     apply_theme(&saved);
 }
 
-fn create_row(label_text: &str, widget: &Button) -> GtkBox {
+fn is_daemon_active() -> bool {
+    Command::new("systemctl")
+        .args(["--user", "is-active", "--quiet", "pwraxiom-daemon.service"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn toggle_daemon(enable: bool) -> Result<(), String> {
+    let _ = Command::new("systemctl")
+        .args(["--user", "daemon-reload"])
+        .status();
+    let args = if enable {
+        vec!["--user", "enable", "--now", "pwraxiom-daemon.service"]
+    } else {
+        vec!["--user", "disable", "--now", "pwraxiom-daemon.service"]
+    };
+    let out = Command::new("systemctl")
+        .args(&args)
+        .output()
+        .map_err(|e| format!("Failed to invoke systemctl: {}", e))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "systemctl command failed.".to_string()
+        } else {
+            stderr
+        });
+    }
+    Ok(())
+}
+
+fn create_row(label_text: &str, widget: &impl IsA<gtk4::Widget>) -> GtkBox {
     let row = GtkBox::new(Orientation::Horizontal, GAP_SMALL);
     row.add_css_class("settings-row-layout");
     let lbl = Label::builder()
         .label(label_text)
+        .css_classes(["custom-row-title"])
         .halign(Align::Start)
         .hexpand(true)
         .build();
@@ -105,15 +138,13 @@ fn create_row(label_text: &str, widget: &Button) -> GtkBox {
 }
 
 fn build_card_container(title_text: &str) -> GtkBox {
-    let container = GtkBox::new(Orientation::Vertical, 12);
+    let container = GtkBox::new(Orientation::Vertical, 10);
     container.add_css_class("theme-section-container");
-    container.set_margin_start(35);
-    container.set_margin_end(35);
 
     let title_lbl = Label::builder()
         .label(title_text.to_uppercase())
         .css_classes(["cpu-brand"])
-        .halign(Align::Center)
+        .halign(Align::Start)
         .build();
 
     container.append(&title_lbl);
@@ -137,25 +168,37 @@ fn is_remote_newer(remote: &str, local: &str) -> bool {
     false
 }
 
-pub fn build_settings_panel(open_dialog_fn: DialogFn) -> GtkBox {
-    let settings_panel = GtkBox::new(Orientation::Vertical, 0);
-    settings_panel.add_css_class("settings-panel-box");
-    settings_panel.set_size_request(760, -1);
-
-    let scrolled_window = ScrolledWindow::builder()
-        .hscrollbar_policy(PolicyType::Never)
-        .vscrollbar_policy(PolicyType::Automatic)
-        .vexpand(true)
-        .hexpand(true)
-        .height_request(340)
+/// Opens the clean, uncluttered Settings popup dialog without stretching the main window.
+pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogFn) {
+    let dialog = Window::builder()
+        .title("Settings — Power Axiom")
+        .modal(true)
+        .default_width(540)
+        .default_height(560)
+        .resizable(true)
         .build();
+    dialog.add_css_class("auth-win");
+    if let Some(parent) = parent_win {
+        dialog.set_transient_for(Some(parent));
+    }
+
+    let root = GtkBox::new(Orientation::Vertical, 14);
+    root.set_margin_top(22);
+    root.set_margin_bottom(22);
+    root.set_margin_start(22);
+    root.set_margin_end(22);
+
+    let title = Label::builder()
+        .label("Settings")
+        .css_classes(["auth-title"])
+        .halign(Align::Center)
+        .build();
+    root.append(&title);
 
     let scroll_content = GtkBox::new(Orientation::Vertical, GAP_LARGE);
-    scroll_content.set_margin_bottom(GAP_LARGE);
 
+    // ---- 1. Appearance ----
     let appearance_card = build_card_container("Appearance");
-    appearance_card.set_margin_top(GAP_LARGE);
-
     let theme_flow = FlowBox::new();
     theme_flow.set_valign(Align::Center);
     theme_flow.set_halign(Align::Center);
@@ -206,73 +249,138 @@ pub fn build_settings_panel(open_dialog_fn: DialogFn) -> GtkBox {
             .push((color.to_string(), btn));
     }
     appearance_card.append(&theme_flow);
+    scroll_content.append(&appearance_card);
 
-    let app_card = build_card_container("Application");
-    let name_lbl = Label::builder()
-        .label(APP_NAME)
-        .css_classes(["auth-title"])
-        .halign(Align::Center)
+    // ---- 2. Daemons & Background Service ----
+    let open_dialog_rc = Rc::new(open_dialog_fn);
+    let daemon_card = build_card_container("Background Daemon & Services");
+
+    let active_now = is_daemon_active();
+    let daemon_status_lbl = Label::builder()
+        .label(if active_now { "Running" } else { "Stopped" })
+        .css_classes([if active_now {
+            "daemon-status-on"
+        } else {
+            "daemon-status-off"
+        }])
         .build();
-    let version_lbl = Label::builder()
-        .label(format!("Version: v{}", env!("CARGO_PKG_VERSION")))
-        .css_classes(["auth-desc"])
-        .halign(Align::Center)
+    daemon_card.append(&create_row("pwraxiom-daemon.service", &daemon_status_lbl));
+
+    let daemon_btn_row = GtkBox::new(Orientation::Horizontal, 10);
+    daemon_btn_row.set_halign(Align::End);
+    let start_daemon_btn = Button::with_label("Enable & Start");
+    start_daemon_btn.add_css_class("boost-btn-style");
+    let stop_daemon_btn = Button::with_label("Stop & Disable");
+    stop_daemon_btn.add_css_class("git-btn");
+
+    let d_err_rc = open_dialog_rc.clone();
+    start_daemon_btn.connect_clicked(clone!(@weak daemon_status_lbl, @weak dialog => move |_| {
+        match toggle_daemon(true) {
+            Ok(()) => {
+                daemon_status_lbl.set_label("Running");
+                daemon_status_lbl.set_css_classes(&["daemon-status-on"]);
+            }
+            Err(e) => (*d_err_rc)(Some(&dialog), "Daemon Control", &e),
+        }
+    }));
+
+    let d_err_rc2 = open_dialog_rc.clone();
+    stop_daemon_btn.connect_clicked(clone!(@weak daemon_status_lbl, @weak dialog => move |_| {
+        match toggle_daemon(false) {
+            Ok(()) => {
+                daemon_status_lbl.set_label("Stopped");
+                daemon_status_lbl.set_css_classes(&["daemon-status-off"]);
+            }
+            Err(e) => (*d_err_rc2)(Some(&dialog), "Daemon Control", &e),
+        }
+    }));
+
+    daemon_btn_row.append(&stop_daemon_btn);
+    daemon_btn_row.append(&start_daemon_btn);
+    daemon_card.append(&daemon_btn_row);
+
+    let detected_daemons = match BackendManager::global().lock() {
+        Ok(m) => {
+            let ds = m.hardware().probe().active_daemons;
+            if ds.is_empty() {
+                "None detected".to_string()
+            } else {
+                ds.join(", ")
+            }
+        }
+        Err(_) => "Unknown".to_string(),
+    };
+    daemon_card.append(&create_row(
+        "System Power Daemons",
+        &Label::builder()
+            .label(&detected_daemons)
+            .css_classes(["app-about-value"])
+            .build(),
+    ));
+    scroll_content.append(&daemon_card);
+
+    // ---- 3. System Safety ----
+    let safety_card = build_card_container("System Safety");
+    let restore_btn = Button::builder()
+        .label("Restore Baseline")
+        .css_classes(["git-btn"])
         .build();
+    let restore_dialog_rc = open_dialog_rc.clone();
+    restore_btn.connect_clicked(clone!(@weak dialog => move |_| {
+        let res = match BackendManager::global().lock() {
+            Ok(mut mgr) => mgr.restore_baseline(None),
+            Err(_) => Err(ApplyError::Failed(
+                "Failed to acquire backend lock.".to_string(),
+            )),
+        };
+        match res {
+            Ok(report) => (*restore_dialog_rc)(Some(&dialog), "Baseline Restored", &report.summary()),
+            Err(ApplyError::NeedsSudoPassword(msg)) | Err(ApplyError::Failed(msg)) => {
+                (*restore_dialog_rc)(Some(&dialog), "Restore Baseline", &msg)
+            }
+        }
+    }));
+    safety_card.append(&create_row("Revert to Initial Sysfs State", &restore_btn));
+    scroll_content.append(&safety_card);
+
+    // ---- 4. About & Updates ----
+    let app_card = build_card_container("About & Updates");
+    app_card.append(&create_row(
+        APP_NAME,
+        &Label::builder()
+            .label(format!("v{}  •  {}", env!("CARGO_PKG_VERSION"), AUTHOR))
+            .css_classes(["app-about-value"])
+            .build(),
+    ));
     let desc_lbl = Label::builder()
         .label(PROJECT_DESCRIPTION)
-        .css_classes(["auth-desc"])
-        .halign(Align::Center)
+        .css_classes(["auth-sub"])
+        .halign(Align::Start)
         .wrap(true)
-        .justify(gtk4::Justification::Center)
         .build();
-    let author_lbl = Label::builder()
-        .label(format!("Author: {}", AUTHOR))
-        .css_classes(["auth-desc"])
-        .halign(Align::Center)
-        .build();
-
-    app_card.append(&name_lbl);
-    app_card.append(&version_lbl);
     app_card.append(&desc_lbl);
-    app_card.append(&author_lbl);
-
-    let links_card = build_card_container("Links & Updates");
-    links_card.set_margin_bottom(GAP_LARGE);
 
     let link_btn = Button::builder()
-        .label("Open GitHub")
+        .label("GitHub")
         .css_classes(["git-btn"])
         .build();
     link_btn.connect_clicked(|_| {
-        let _ = std::process::Command::new("xdg-open").arg(GITHUB_URL).spawn();
+        let _ = Command::new("xdg-open").arg(GITHUB_URL).spawn();
     });
-
-    let latest_version_lbl = Label::builder()
-        .label("Not Checked")
-        .halign(Align::End)
-        .hexpand(true)
-        .css_classes(["app-about-value"])
-        .build();
-
     let update_btn = Button::builder()
         .label("Check Update")
-        .icon_name("software-update-symbolic")
-        .focusable(true)
         .css_classes(["boost-btn-style"])
         .build();
 
-    let open_dialog_rc = Rc::new(open_dialog_fn);
-    let restore_dialog_rc = open_dialog_rc.clone();
-
-    update_btn.connect_clicked(clone!(@weak update_btn, @weak latest_version_lbl => move |_| {
+    let upd_dialog_rc = open_dialog_rc;
+    update_btn.connect_clicked(clone!(@weak update_btn, @weak dialog => move |_| {
         update_btn.set_sensitive(false);
         update_btn.set_label("Checking...");
-
-        let nested_dialog = open_dialog_rc.clone();
+        let nested_dialog = upd_dialog_rc.clone();
         let (tx, rx) = std::sync::mpsc::channel();
 
         std::thread::spawn(move || {
-            let output = std::process::Command::new("curl")
+            let output = Command::new("curl")
                 .args([
                     "-fsSL",
                     "-m", "8",
@@ -280,7 +388,6 @@ pub fn build_settings_panel(open_dialog_fn: DialogFn) -> GtkBox {
                     "https://api.github.com/repos/MR-PR0G/PwrAxiom/releases/latest",
                 ])
                 .output();
-
             match output {
                 Ok(out) if out.status.success() => {
                     let stdout_str = String::from_utf8_lossy(&out.stdout);
@@ -290,12 +397,8 @@ pub fn build_settings_panel(open_dialog_fn: DialogFn) -> GtkBox {
                         let _ = tx.send(Err("ParseError".to_string()));
                     }
                 }
-                Ok(_) => {
-                    let _ = tx.send(Err("ServerError".to_string()));
-                }
-                Err(_) => {
-                    let _ = tx.send(Err("NetworkError".to_string()));
-                }
+                Ok(_) => { let _ = tx.send(Err("ServerError".to_string())); }
+                Err(_) => { let _ = tx.send(Err("NetworkError".to_string())); }
             }
         });
 
@@ -304,30 +407,26 @@ pub fn build_settings_panel(open_dialog_fn: DialogFn) -> GtkBox {
                 Ok(res) => {
                     update_btn.set_sensitive(true);
                     update_btn.set_label("Check Update");
-                    let parent_window = update_btn.root().and_then(|r| r.downcast::<Window>().ok());
-
                     match res {
                         Ok(tag_name) => {
-                            let remote_tag = tag_name.trim().trim_start_matches('v').to_string();
+                            let remote_tag = tag_name.trim().trim_start_matches('v');
                             let native_tag = env!("CARGO_PKG_VERSION").trim().trim_start_matches('v');
-
-                            latest_version_lbl.set_label(&tag_name);
-
-                            if remote_tag == native_tag {
-                                (*nested_dialog)(parent_window.as_ref(), "Up to Date", "Your Power Axiom installation is up to date.");
-                            } else if is_remote_newer(&remote_tag, native_tag) {
-                                (*nested_dialog)(parent_window.as_ref(), "Update Available", &format!("A newer version (v{}) is available on GitHub.", remote_tag));
+                            let msg = if remote_tag == native_tag {
+                                "Your Power Axiom installation is up to date.".to_string()
+                            } else if is_remote_newer(remote_tag, native_tag) {
+                                format!("A newer version (v{}) is available on GitHub.", remote_tag)
                             } else {
-                                (*nested_dialog)(parent_window.as_ref(), "Up to Date", "Your running version is newer than the latest published release.");
-                            }
+                                "Your running version is newer than the latest published release.".to_string()
+                            };
+                            (*nested_dialog)(Some(&dialog), "Updates", &msg);
                         }
                         Err(e) => {
                             let msg = match e.as_str() {
-                                "NetworkError" => "Could not run curl or reach GitHub. Ensure curl and internet access are available.",
+                                "NetworkError" => "Could not run curl or reach GitHub.",
                                 "ParseError" => "Unexpected response format from GitHub API.",
                                 _ => "GitHub API returned an error or rate limit was reached.",
                             };
-                            (*nested_dialog)(parent_window.as_ref(), "Update Check Failed", msg);
+                            (*nested_dialog)(Some(&dialog), "Update Check Failed", msg);
                         }
                     }
                     glib::ControlFlow::Break
@@ -342,52 +441,27 @@ pub fn build_settings_panel(open_dialog_fn: DialogFn) -> GtkBox {
         });
     }));
 
-    let git_row = create_row("GitHub Repository", &link_btn);
-    let update_row = create_row("Update Management", &update_btn);
-
-    let restore_btn = Button::builder()
-        .label("Restore Baseline")
-        .css_classes(["git-btn"])
-        .build();
-    restore_btn.connect_clicked(clone!(@weak restore_btn => move |_| {
-        let parent_window = restore_btn.root().and_then(|r| r.downcast::<Window>().ok());
-        let res = match crate::backend::BackendManager::global().lock() {
-            Ok(mut mgr) => mgr.restore_baseline(None),
-            Err(_) => Err(crate::backend::ApplyError::Failed(
-                "Failed to acquire backend lock.".to_string(),
-            )),
-        };
-        match res {
-            Ok(report) => (*restore_dialog_rc)(
-                parent_window.as_ref(),
-                "Baseline Restored",
-                &report.summary(),
-            ),
-            Err(crate::backend::ApplyError::NeedsSudoPassword(msg))
-            | Err(crate::backend::ApplyError::Failed(msg)) => (*restore_dialog_rc)(
-                parent_window.as_ref(),
-                "Restore Baseline",
-                &msg,
-            ),
-        }
-    }));
-    let restore_row = create_row("Initial System State", &restore_btn);
-
-    links_card.append(&git_row);
-    links_card.append(&update_row);
-    links_card.append(&restore_row);
-
-    let label_box = GtkBox::new(Orientation::Horizontal, GAP_SMALL);
-    label_box.append(&Label::builder().label("Latest Release:").halign(Align::Start).build());
-    label_box.append(&latest_version_lbl);
-    links_card.append(&label_box);
-
-    scroll_content.append(&appearance_card);
+    let about_btn_row = GtkBox::new(Orientation::Horizontal, 10);
+    about_btn_row.set_halign(Align::End);
+    about_btn_row.append(&link_btn);
+    about_btn_row.append(&update_btn);
+    app_card.append(&about_btn_row);
     scroll_content.append(&app_card);
-    scroll_content.append(&links_card);
 
-    scrolled_window.set_child(Some(&scroll_content));
-    settings_panel.append(&scrolled_window);
+    let scrolled = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::Automatic)
+        .vexpand(true)
+        .child(&scroll_content)
+        .build();
+    root.append(&scrolled);
 
-    settings_panel
+    let close_btn = Button::with_label("Close");
+    close_btn.add_css_class("git-btn");
+    close_btn.set_halign(Align::Center);
+    close_btn.connect_clicked(clone!(@weak dialog => move |_| dialog.close()));
+    root.append(&close_btn);
+
+    dialog.set_child(Some(&root));
+    dialog.present();
 }

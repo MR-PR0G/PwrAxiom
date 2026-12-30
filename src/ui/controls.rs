@@ -1,7 +1,7 @@
 use glib::clone;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box, Button, Label, Orientation, PasswordEntry, PolicyType, ProgressBar,
+    Align, Box, Button, Label, Orientation, PasswordEntry, PolicyType, ProgressBar, Scale,
     ScrolledWindow, Window,
 };
 use std::cell::RefCell;
@@ -405,6 +405,50 @@ fn apply_profile_async(
     );
 }
 
+fn profile_index(profile: Profile) -> usize {
+    match profile {
+        Profile::UltraSave => 0,
+        Profile::Save => 1,
+        Profile::Balanced => 2,
+        Profile::Performance => 3,
+        Profile::Custom => 2,
+    }
+}
+
+fn index_to_profile(idx: usize) -> Profile {
+    match idx {
+        0 => Profile::UltraSave,
+        1 => Profile::Save,
+        3 => Profile::Performance,
+        _ => Profile::Balanced,
+    }
+}
+
+fn profile_meta(profile: Profile) -> (&'static str, &'static str) {
+    match profile {
+        Profile::UltraSave => (
+            "Ultra Save",
+            "Aggressive laptop battery saver: caps CPU to 45%, disables Turbo Boost, throttles iGPU safely, and activates deep power saving across buses.",
+        ),
+        Profile::Save => (
+            "Save",
+            "Caps CPU frequency to 75%, prioritizes power efficiency, and enables bus/Wi-Fi saving.",
+        ),
+        Profile::Balanced => (
+            "Balanced",
+            "Restores dynamic defaults across CPU, GPU, PCIe, and storage subsystems.",
+        ),
+        Profile::Performance => (
+            "Performance",
+            "Unlocks maximum CPU frequency, Turbo Boost, high GPU target, and low-latency I/O.",
+        ),
+        Profile::Custom => (
+            "Custom Setup",
+            "Applies your saved per-subsystem overrides within safe hardware bounds.",
+        ),
+    }
+}
+
 fn profile_caption(profile: Profile) -> &'static str {
     match profile {
         Profile::UltraSave => "Ultra Save — 45% CPU cap, Turbo off, deep bus & iGPU power saving",
@@ -415,15 +459,41 @@ fn profile_caption(profile: Profile) -> &'static str {
     }
 }
 
+fn custom_summary_text() -> String {
+    let cfg = config::load_custom_config();
+    let gov = cfg.governor.as_deref().unwrap_or("keep");
+    let boost = if cfg.turbo_enabled { "on" } else { "off" };
+    format!(
+        "Governor: {}  •  Max Freq: {}%  •  Boost: {}  •  ASPM: {}",
+        gov,
+        cfg.max_freq_pct,
+        boost,
+        cfg.aspm_policy.as_deref().unwrap_or("keep")
+    )
+}
+
 pub fn create() -> Box {
-    let main_vbox = Box::new(Orientation::Vertical, 10);
+    let main_vbox = Box::new(Orientation::Vertical, 12);
     main_vbox.set_halign(Align::Center);
     main_vbox.set_margin_top(6);
 
-    let rail = Box::new(Orientation::Horizontal, 6);
+    // ---- 1. Smooth Draggable 4-Mode Power Rail ----
+    let rail = Box::new(Orientation::Vertical, 10);
     rail.add_css_class("profile-rail");
     rail.set_halign(Align::Center);
-    rail.set_homogeneous(true);
+
+    let saved = config::load_profile();
+    let slider = Scale::with_range(Orientation::Horizontal, 0.0, 3.0, 1.0);
+    slider.add_css_class("profile-slider");
+    slider.set_draw_value(false);
+    slider.set_hexpand(true);
+    slider.set_value(profile_index(saved) as f64);
+    for i in 0..=3 {
+        slider.add_mark(i as f64, gtk4::PositionType::Bottom, None);
+    }
+
+    let labels_row = Box::new(Orientation::Horizontal, 8);
+    labels_row.set_homogeneous(true);
 
     let btn_ultra_save = Button::builder()
         .label("Ultra Save")
@@ -445,95 +515,122 @@ pub fn create() -> Box {
         .css_classes(["rail-segment"])
         .focusable(false)
         .build();
-    let btn_custom_setup = Button::builder()
-        .label("Custom")
-        .css_classes(["rail-segment"])
-        .focusable(false)
-        .build();
 
-    rail.append(&btn_ultra_save);
-    rail.append(&btn_save);
-    rail.append(&btn_balanced);
-    rail.append(&btn_perf);
-    rail.append(&btn_custom_setup);
+    labels_row.append(&btn_ultra_save);
+    labels_row.append(&btn_save);
+    labels_row.append(&btn_balanced);
+    labels_row.append(&btn_perf);
 
-    let saved = config::load_profile();
     let caption_lbl = Label::builder()
         .label(profile_caption(saved))
         .css_classes(["rail-caption"])
         .halign(Align::Center)
         .build();
 
-    match saved {
-        Profile::Custom => mark_button_active(&btn_custom_setup),
-        Profile::Balanced => mark_button_active(&btn_balanced),
-        Profile::Performance => mark_button_active(&btn_perf),
-        Profile::UltraSave => mark_button_active(&btn_ultra_save),
-        Profile::Save => mark_button_active(&btn_save),
+    rail.append(&slider);
+    rail.append(&labels_row);
+    rail.append(&caption_lbl);
+
+    let rail_btns = [
+        btn_ultra_save.clone(),
+        btn_save.clone(),
+        btn_balanced.clone(),
+        btn_perf.clone(),
+    ];
+
+    if saved != Profile::Custom {
+        mark_button_active(&rail_btns[profile_index(saved)]);
     }
 
-    btn_custom_setup.connect_clicked(clone!(@weak main_vbox, @weak caption_lbl, @strong btn_custom_setup => move |_| {
-        let root_w = main_vbox.root().and_then(|r| r.downcast::<Window>().ok());
-        let parent_clone = main_vbox.clone();
-        let btn_clone = btn_custom_setup.clone();
-        let cap_clone = caption_lbl.clone();
-        custom_setup::open(root_w.as_ref(), move || {
-            cap_clone.set_label(profile_caption(Profile::Custom));
-            open_confirm_profile_dialog(
-                &parent_clone,
-                &btn_clone,
-                "Custom Setup",
-                "Applies your saved per-subsystem overrides within safe hardware bounds.",
-                Profile::Custom,
-            );
-        });
-    }));
+    // Handle clicking any of the 4 labels on the rail.
+    for (idx, btn) in rail_btns.iter().enumerate() {
+        let profile = index_to_profile(idx);
+        let (title, desc) = profile_meta(profile);
+        btn.connect_clicked(clone!(
+            @weak main_vbox, @weak slider, @weak caption_lbl, @strong btn => move |_| {
+                slider.set_value(idx as f64);
+                caption_lbl.set_label(profile_caption(profile));
+                open_confirm_profile_dialog(&main_vbox, &btn, title, desc, profile);
+            }
+        ));
+    }
 
-    btn_perf.connect_clicked(clone!(@weak main_vbox, @weak caption_lbl, @strong btn_perf => move |_| {
-        caption_lbl.set_label(profile_caption(Profile::Performance));
-        open_confirm_profile_dialog(
-            &main_vbox,
-            &btn_perf,
-            "Performance",
-            "Unlocks maximum CPU frequency, Turbo Boost, high GPU target, and low-latency I/O.",
-            Profile::Performance,
-        );
-    }));
+    // Handle dragging the slider thumb smoothly across the 4 stops.
+    slider.connect_change_value(clone!(
+        @weak main_vbox, @weak caption_lbl, @strong rail_btns => @default-return glib::Propagation::Proceed, move |_s, _scroll, val| {
+            let idx = val.round().clamp(0.0, 3.0) as usize;
+            let profile = index_to_profile(idx);
+            let (title, desc) = profile_meta(profile);
+            caption_lbl.set_label(profile_caption(profile));
+            open_confirm_profile_dialog(&main_vbox, &rail_btns[idx], title, desc, profile);
+            glib::Propagation::Proceed
+        }
+    ));
 
-    btn_save.connect_clicked(clone!(@weak main_vbox, @weak caption_lbl, @strong btn_save => move |_| {
-        caption_lbl.set_label(profile_caption(Profile::Save));
-        open_confirm_profile_dialog(
-            &main_vbox,
-            &btn_save,
-            "Save",
-            "Caps CPU frequency to 75%, prioritizes power efficiency, and enables bus/Wi-Fi saving.",
-            Profile::Save,
-        );
-    }));
+    // ---- 2. Dedicated Custom Setup Card underneath the rail ----
+    let custom_card = Box::new(Orientation::Horizontal, 16);
+    custom_card.add_css_class("custom-inline-card");
+    custom_card.set_halign(Align::Center);
 
-    btn_balanced.connect_clicked(clone!(@weak main_vbox, @weak caption_lbl, @strong btn_balanced => move |_| {
-        caption_lbl.set_label(profile_caption(Profile::Balanced));
-        open_confirm_profile_dialog(
-            &main_vbox,
-            &btn_balanced,
-            "Balanced",
-            "Restores dynamic defaults across CPU, GPU, PCIe, and storage subsystems.",
-            Profile::Balanced,
-        );
-    }));
+    let custom_left = Box::new(Orientation::Vertical, 3);
+    custom_left.set_hexpand(true);
+    let custom_title = Label::builder()
+        .label("CUSTOM SETUP")
+        .css_classes(["cpu-brand"])
+        .halign(Align::Start)
+        .build();
+    let custom_summary = Label::builder()
+        .label(custom_summary_text())
+        .css_classes(["auth-sub"])
+        .halign(Align::Start)
+        .build();
+    custom_left.append(&custom_title);
+    custom_left.append(&custom_summary);
 
-    btn_ultra_save.connect_clicked(clone!(@weak main_vbox, @weak caption_lbl, @strong btn_ultra_save => move |_| {
-        caption_lbl.set_label(profile_caption(Profile::UltraSave));
-        open_confirm_profile_dialog(
-            &main_vbox,
-            &btn_ultra_save,
-            "Ultra Save",
-            "Aggressive laptop battery saver: caps CPU to 45%, disables Turbo Boost, throttles iGPU safely, and activates deep power saving across buses.",
-            Profile::UltraSave,
-        );
-    }));
+    let btn_configure_custom = Button::builder()
+        .label("Configure")
+        .css_classes(["git-btn"])
+        .valign(Align::Center)
+        .build();
+    let btn_apply_custom = Button::builder()
+        .label("Apply Custom")
+        .css_classes(["boost-btn-style"])
+        .valign(Align::Center)
+        .build();
+
+    if saved == Profile::Custom {
+        mark_button_active(&btn_apply_custom);
+    }
+
+    btn_configure_custom.connect_clicked(clone!(
+        @weak main_vbox, @weak caption_lbl, @weak custom_summary, @strong btn_apply_custom => move |_| {
+            let root_w = main_vbox.root().and_then(|r| r.downcast::<Window>().ok());
+            let parent_clone = main_vbox.clone();
+            let btn_clone = btn_apply_custom.clone();
+            let cap_clone = caption_lbl.clone();
+            let sum_clone = custom_summary.clone();
+            custom_setup::open(root_w.as_ref(), move || {
+                sum_clone.set_label(&custom_summary_text());
+                cap_clone.set_label(profile_caption(Profile::Custom));
+                let (title, desc) = profile_meta(Profile::Custom);
+                open_confirm_profile_dialog(&parent_clone, &btn_clone, title, desc, Profile::Custom);
+            });
+        }
+    ));
+
+    btn_apply_custom.connect_clicked(clone!(
+        @weak main_vbox, @weak caption_lbl, @strong btn_apply_custom => move |_| {
+            caption_lbl.set_label(profile_caption(Profile::Custom));
+            let (title, desc) = profile_meta(Profile::Custom);
+            open_confirm_profile_dialog(&main_vbox, &btn_apply_custom, title, desc, Profile::Custom);
+        }
+    ));
+
+    custom_card.append(&custom_left);
+    custom_card.append(&btn_configure_custom);
+    custom_card.append(&btn_apply_custom);
 
     main_vbox.append(&rail);
-    main_vbox.append(&caption_lbl);
+    main_vbox.append(&custom_card);
     main_vbox
 }
