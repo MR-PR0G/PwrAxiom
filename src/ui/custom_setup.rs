@@ -53,25 +53,29 @@ where
     panel.set_hexpand(true);
 
     let header = GtkBox::new(Orientation::Horizontal, 10);
+    header.set_valign(Align::Center);
     let title = Label::builder()
         .label("CUSTOM SETUP")
         .css_classes(["cpu-brand"])
         .halign(Align::Start)
+        .valign(Align::Center)
         .build();
     let active_badge = Label::builder()
         .label("● ACTIVE")
         .css_classes(["custom-active-badge"])
         .halign(Align::Start)
+        .valign(Align::Center)
         .visible(is_custom_active)
         .build();
     let hw_info = Label::builder()
         .label(format!(
-            "{}  •  {} cores  •  Safe bounds enforced",
+            "{}  •  {} cores",
             caps.scaling_driver.as_deref().unwrap_or("generic"),
             caps.cpu_count
         ))
         .css_classes(["auth-sub"])
         .halign(Align::End)
+        .valign(Align::Center)
         .hexpand(true)
         .build();
     header.append(&title);
@@ -203,12 +207,7 @@ where
 
     // ---- Footer Actions ----
     let footer = GtkBox::new(Orientation::Horizontal, 10);
-    let hint = Label::builder()
-        .label("Changes are previewed before applying — display GPU & HID input are always protected.")
-        .css_classes(["auth-sub"])
-        .halign(Align::Start)
-        .hexpand(true)
-        .build();
+    footer.set_halign(Align::End);
 
     let reset_btn = Button::with_label("Reset Defaults");
     reset_btn.add_css_class("git-btn");
@@ -290,7 +289,6 @@ where
         on_apply();
     });
 
-    footer.append(&hint);
     footer.append(&reset_btn);
     footer.append(&apply_btn);
     panel.append(&footer);

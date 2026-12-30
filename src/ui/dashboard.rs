@@ -751,7 +751,7 @@ fn build_cpu_panel() -> (GtkBox, Label, Label, Label, Label, FlowBox) {
         .hscrollbar_policy(PolicyType::Never)
         .vscrollbar_policy(PolicyType::Automatic)
         .child(&flow_box)
-        .height_request(198)
+        .height_request(178)
         .build();
 
     let cores_wrapper = GtkBox::new(Orientation::Vertical, 0);
@@ -1273,18 +1273,34 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
         }),
     );
 
-    let header_bar = GtkBox::new(Orientation::Horizontal, 10);
+    let header_bar = GtkBox::new(Orientation::Horizontal, 8);
     header_bar.add_css_class("top-header-bar");
+    header_bar.set_valign(Align::Center);
 
     let header_title = Label::builder()
         .label("POWER AXIOM")
         .css_classes(["app-header-title"])
         .halign(Align::Start)
-        .hexpand(true)
+        .valign(Align::Center)
         .build();
+
+    let powered_btn = Button::builder()
+        .label("Powered by Mr.Prog")
+        .css_classes(["powered-by-btn"])
+        .halign(Align::Start)
+        .valign(Align::Center)
+        .hexpand(true)
+        .focusable(false)
+        .build();
+    powered_btn.connect_clicked(|_| {
+        let _ = std::process::Command::new("xdg-open")
+            .arg("https://github.com/MR-PR0G")
+            .spawn();
+    });
 
     let settings_btn = Button::builder()
         .halign(Align::End)
+        .valign(Align::Center)
         .tooltip_text("Settings & Daemons")
         .css_classes(["settings-corner-btn"])
         .icon_name("preferences-system-symbolic")
@@ -1300,6 +1316,7 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
     });
 
     header_bar.append(&header_title);
+    header_bar.append(&powered_btn);
     header_bar.append(&settings_btn);
 
     container.append(&header_bar);

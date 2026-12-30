@@ -175,9 +175,9 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
         .modal(true)
         .default_width(540)
         .default_height(560)
-        .resizable(true)
+        .resizable(false)
         .build();
-    dialog.add_css_class("auth-win");
+    dialog.add_css_class("settings-win");
     if let Some(parent) = parent_win {
         dialog.set_transient_for(Some(parent));
     }
@@ -508,6 +508,8 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
     let scrolled = ScrolledWindow::builder()
         .hscrollbar_policy(PolicyType::Never)
         .vscrollbar_policy(PolicyType::Automatic)
+        .min_content_width(490)
+        .min_content_height(430)
         .vexpand(true)
         .child(&scroll_content)
         .build();

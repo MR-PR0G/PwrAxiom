@@ -3,41 +3,41 @@
 @define-color secondary_color rgba(0, 229, 255, 0.25);
 
 window {
-    background-color: #0b0d12;
+    background-color: #07090d;
     color: #f1f5f9;
 }
 
 /* ================= UI COMPONENTS ================= */
 .glass-monitor {
-    background-color: #12161f;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 22px;
-    padding: 14px 16px;
-    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+    background-color: #0f1219;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 20px;
+    padding: 12px 14px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.50);
 }
 
 .cpu-box {
-    background-color: #181d28;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 16px;
-    padding: 12px;
+    background-color: #151923;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 14px;
+    padding: 10px 12px;
 }
 
 .cpu-brand {
     font-size: 10px;
     color: @primary_color;
     font-weight: 800;
-    margin-bottom: 6px;
+    margin-bottom: 4px;
     text-transform: uppercase;
     letter-spacing: 1px;
 }
 
 .cores-wrapper {
-    border: 1px solid rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.05);
     border-radius: 10px;
-    padding: 6px;
-    background-color: rgba(0, 0, 0, 0.25);
-    margin-bottom: 6px;
+    padding: 5px;
+    background-color: rgba(0, 0, 0, 0.28);
+    margin-bottom: 4px;
 }
 
 .dash-title {
@@ -128,8 +128,8 @@ window {
 }
 
 .gpu-bar-overlay {
-    min-height: 112px;
-    margin: 6px;
+    min-height: 98px;
+    margin: 5px;
 }
 
 .gpu-bar {
@@ -165,97 +165,120 @@ window {
 
 /* ================= HEADER BAR & CORNER SETTINGS ================= */
 .top-header-bar {
-    padding: 0 6px 6px 6px;
+    padding: 0 2px 2px 2px;
+    min-height: 30px;
 }
 
 .app-header-title {
-    font-size: 13px;
+    font-size: 12px;
     font-weight: 800;
     color: @primary_color;
-    letter-spacing: 1.8px;
+    letter-spacing: 1.6px;
+}
+
+.powered-by-btn {
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    padding: 0 4px;
+    min-height: 0;
+    min-width: 0;
+    color: #5b6678;
+    font-size: 10.5px;
+    font-weight: 600;
+    text-decoration: none;
+    transition: color 0.15s ease;
+}
+
+.powered-by-btn:hover {
+    color: #94a3b8;
+    background-color: transparent;
+    text-decoration: none;
 }
 
 .settings-corner-btn {
-    border-radius: 12px;
-    min-width: 38px;
-    min-height: 36px;
+    border-radius: 9px;
+    min-width: 28px;
+    min-height: 28px;
+    padding: 2px;
     background-image: none;
-    background-color: rgba(25, 25, 32, 0.85);
-    border: 1px solid @secondary_color;
-    color: #ffffff;
-    transition: border-color 0.2s ease, box-shadow 0.2s ease, background-color 0.2s ease;
+    background-color: #151923;
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    color: #cbd5e1;
+    transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
 }
 
 .settings-corner-btn:hover {
     border-color: @primary_color;
-    background-color: rgba(34, 34, 44, 0.95);
-    box-shadow: 0 0 14px @secondary_color;
+    background-color: #1c2230;
+    color: #ffffff;
 }
 
 .settings-corner-btn image {
-    color: #ffffff;
+    color: #cbd5e1;
 }
 
 /* ================= MINIMAL FAST 4-MODE DOCK (ZERO-LAG NATIVE CSS) ================= */
 .mode-dock {
-    background-color: #12161f;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 18px;
-    padding: 8px;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.40);
+    background-color: #0f1219;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 16px;
+    padding: 7px;
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
 }
 
 .mode-btn {
-    min-height: 44px;
-    background: linear-gradient(180deg, #212736 0%, #171c26 100%);
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-top-color: rgba(255, 255, 255, 0.16);
-    border-radius: 12px;
+    min-height: 40px;
+    background: linear-gradient(180deg, #1b202d 0%, #131720 100%);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-top-color: rgba(255, 255, 255, 0.14);
+    border-radius: 11px;
     color: #cbd5e1;
     font-weight: 700;
     font-size: 13px;
-    padding: 6px 14px;
-    box-shadow: 0 3px 8px rgba(0, 0, 0, 0.35);
+    padding: 5px 12px;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.4);
     transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
 }
 
 .mode-btn:hover {
-    background: linear-gradient(180deg, #2a3245 0%, #1f2634 100%);
+    background: linear-gradient(180deg, #242b3b 0%, #1a202d 100%);
     color: #ffffff;
     border-color: @primary_color;
-    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.42), 0 0 12px @secondary_color;
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45), 0 0 10px @secondary_color;
 }
 
 .mode-btn:active {
-    background: #141821;
-    box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.5);
+    background: #10131b;
+    box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.55);
 }
 
 .mode-btn-active {
-    background: linear-gradient(180deg, alpha(@primary_color, 0.28) 0%, alpha(@primary_color, 0.12) 100%);
+    background: linear-gradient(180deg, alpha(@primary_color, 0.24) 0%, alpha(@primary_color, 0.10) 100%);
     border: 1.5px solid @primary_color;
     color: #ffffff;
-    box-shadow: 0 0 16px @secondary_color;
+    box-shadow: 0 0 14px @secondary_color;
 }
 
 .mode-btn-active:hover {
     border-color: #ffffff;
-    box-shadow: 0 0 20px @secondary_color;
+    box-shadow: 0 0 18px @secondary_color;
 }
 
 .custom-inline-panel {
-    background-color: #12161f;
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    border-radius: 18px;
-    padding: 12px 14px;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.40);
+    background-color: #0f1219;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 16px;
+    padding: 10px 14px;
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
 }
 
 .custom-col-card {
-    background-color: #181d28;
-    border: 1px solid rgba(255, 255, 255, 0.07);
+    background-color: #151923;
+    border: 1px solid rgba(255, 255, 255, 0.06);
     border-radius: 12px;
-    padding: 10px 12px;
+    padding: 8px 12px;
 }
 
 .tool-ok {
@@ -349,10 +372,15 @@ window {
 }
 
 .theme-section-container {
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    padding: 12px 14px;
+    background-color: #151923;
+}
+
+.settings-win {
+    background-color: #0b0e14;
     border: 1px solid rgba(255, 255, 255, 0.10);
-    border-radius: 14px;
-    padding: 14px 16px;
-    background-color: #181d28;
 }
 
 /* ================= SETTINGS & DIALOGS ================= */
