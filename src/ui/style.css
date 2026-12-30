@@ -1,26 +1,60 @@
-/* Default GTK4 theme color definitions (overridden dynamically by the theme provider) */
-@define-color primary_color #00e5ff;
-@define-color secondary_color rgba(0, 229, 255, 0.25);
+/* Default GTK4 theme color definitions (Amber/Yellow default, overridden dynamically) */
+@define-color primary_color #ffaa00;
+@define-color secondary_color rgba(255, 170, 0, 0.24);
 
 window {
-    background-color: #07090d;
+    background-color: #06080b;
     color: #f1f5f9;
+}
+
+window.light-theme {
+    background-color: #edf0f5;
+    color: #0f172a;
 }
 
 /* ================= UI COMPONENTS ================= */
 .glass-monitor {
-    background-color: #0f1219;
+    background-color: #0c0f15;
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 20px;
     padding: 12px 14px;
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.50);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+}
+
+window.light-theme .glass-monitor,
+window.light-theme .mode-dock,
+window.light-theme .custom-inline-panel {
+    background-color: #f8fafc;
+    border: 1px solid rgba(15, 23, 42, 0.12);
+    box-shadow: 0 8px 20px rgba(15, 23, 42, 0.08);
 }
 
 .cpu-box {
-    background-color: #151923;
+    background-color: #12161f;
     border: 1px solid rgba(255, 255, 255, 0.07);
     border-radius: 14px;
     padding: 10px 12px;
+}
+
+window.light-theme .cpu-box,
+window.light-theme .custom-col-card,
+window.light-theme .gpu-container,
+window.light-theme .theme-section-container {
+    background-color: #eef2f6;
+    border: 1px solid rgba(15, 23, 42, 0.10);
+}
+
+window.light-theme .dash-value-small,
+window.light-theme .mini-core-val,
+window.light-theme .gpu-stat-val,
+window.light-theme .custom-row-title,
+window.light-theme .mode-btn {
+    color: #0f172a;
+}
+
+window.light-theme .mode-btn {
+    background: linear-gradient(180deg, #ffffff 0%, #e2e8f0 100%);
+    border-color: rgba(15, 23, 42, 0.14);
 }
 
 .cpu-brand {
@@ -198,34 +232,39 @@ window {
 }
 
 .settings-corner-btn {
-    border-radius: 9px;
-    min-width: 28px;
-    min-height: 28px;
-    padding: 2px;
+    border-radius: 8px;
+    min-width: 26px;
+    min-height: 26px;
+    padding: 3px;
     background-image: none;
-    background-color: #151923;
-    border: 1px solid rgba(255, 255, 255, 0.10);
-    color: #cbd5e1;
-    transition: border-color 0.15s ease, color 0.15s ease, background-color 0.15s ease;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    color: #94a3b8;
+    transition: color 0.15s ease;
 }
 
 .settings-corner-btn:hover {
-    border-color: @primary_color;
-    background-color: #1c2230;
-    color: #ffffff;
+    background-color: transparent;
+    color: @primary_color;
 }
 
 .settings-corner-btn image {
-    color: #cbd5e1;
+    color: #94a3b8;
+    transition: color 0.15s ease;
+}
+
+.settings-corner-btn:hover image {
+    color: @primary_color;
 }
 
 /* ================= MINIMAL FAST 4-MODE DOCK (ZERO-LAG NATIVE CSS) ================= */
 .mode-dock {
-    background-color: #0f1219;
+    background-color: #0c0f15;
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 16px;
     padding: 7px;
-    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.50);
 }
 
 .mode-btn {
@@ -267,15 +306,15 @@ window {
 }
 
 .custom-inline-panel {
-    background-color: #0f1219;
+    background-color: #0c0f15;
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 16px;
     padding: 10px 14px;
-    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.50);
 }
 
 .custom-col-card {
-    background-color: #151923;
+    background-color: #12161f;
     border: 1px solid rgba(255, 255, 255, 0.06);
     border-radius: 12px;
     padding: 8px 12px;

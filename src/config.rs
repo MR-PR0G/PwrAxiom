@@ -5,9 +5,10 @@ use crate::backend::{CustomConfig, Profile};
 
 const APP_DIR_NAME: &str = "pwraxiom";
 const THEME_FILE: &str = "theme";
+const THEME_MODE_FILE: &str = "theme_mode";
 const PROFILE_FILE: &str = "profile";
 const CUSTOM_FILE: &str = "custom.json";
-const DEFAULT_THEME_COLOR: &str = "#00e5ff";
+const DEFAULT_THEME_COLOR: &str = "#ffaa00";
 
 /// Returns the XDG-compliant configuration directory for Power Axiom,
 /// falling back to `~/.config/pwraxiom` or the system temp directory.
@@ -50,6 +51,20 @@ pub fn load_theme() -> String {
         }
     }
     DEFAULT_THEME_COLOR.to_string()
+}
+
+pub fn save_theme_mode(mode: &str) {
+    let m = if mode == "light" { "light" } else { "dark" };
+    let _ = fs::write(config_dir().join(THEME_MODE_FILE), m);
+}
+
+pub fn load_theme_mode() -> String {
+    if let Ok(content) = fs::read_to_string(config_dir().join(THEME_MODE_FILE)) {
+        if content.trim() == "light" {
+            return "light".to_string();
+        }
+    }
+    "dark".to_string()
 }
 
 pub fn save_profile(profile: Profile) {

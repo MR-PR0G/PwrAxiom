@@ -132,7 +132,10 @@ where
     cores_scale.set_width_request(145);
     cores_scale.set_draw_value(true);
     cores_scale.set_value(initial.max_online_cores as f64);
-    left_col.append(&compact_row("Cores (0=All)", &cores_scale));
+    cores_scale.set_tooltip_text(Some(
+        "0 keeps all cores online (recommended — idle cores enter deep C-states automatically). Non-zero drains idle cores safely before parking.",
+    ));
+    left_col.append(&compact_row("Active Cores (0=All)", &cores_scale));
 
     let uv_scale = Scale::with_range(Orientation::Horizontal, -50.0, 0.0, 5.0);
     uv_scale.set_width_request(145);
@@ -205,9 +208,27 @@ where
     cols.append(&right_col);
     panel.append(&cols);
 
-    // ---- Footer Actions ----
-    let footer = GtkBox::new(Orientation::Horizontal, 10);
-    footer.set_halign(Align::End);
+    // ---- Footer Actions (Quick Presets + Reset + Apply) ----
+    let footer = GtkBox::new(Orientation::Horizontal, 8);
+
+    let max_bat_btn = Button::with_label("Max Battery Preset");
+    max_bat_btn.add_css_class("git-btn");
+    max_bat_btn.connect_clicked(clone!(
+        @weak freq_scale, @weak turbo_sw, @weak gpu_dd, @weak usb_sw,
+        @weak audio_sw, @weak wifi_sw, @weak wb_scale, @weak nmi_sw => move |_| {
+            freq_scale.set_value(45.0);
+            turbo_sw.set_active(false);
+            gpu_dd.set_selected(0);
+            usb_sw.set_active(true);
+            audio_sw.set_active(true);
+            wifi_sw.set_active(true);
+            wb_scale.set_value(6000.0);
+            nmi_sw.set_active(false);
+        }
+    ));
+
+    let spacer = GtkBox::new(Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
 
     let reset_btn = Button::with_label("Reset Defaults");
     reset_btn.add_css_class("git-btn");
@@ -289,6 +310,8 @@ where
         on_apply();
     });
 
+    footer.append(&max_bat_btn);
+    footer.append(&spacer);
     footer.append(&reset_btn);
     footer.append(&apply_btn);
     panel.append(&footer);

@@ -548,11 +548,11 @@ fn open_memory_boost_dialog(parent_win: Option<&Window>) {
     let dialog = Window::builder()
         .title("Memory Optimizer")
         .modal(true)
-        .default_width(460)
-        .default_height(340)
+        .default_width(480)
+        .default_height(460)
         .resizable(false)
         .build();
-    dialog.add_css_class("auth-win");
+    dialog.add_css_class("settings-win");
     if let Some(parent) = parent_win {
         dialog.set_transient_for(Some(parent));
     }
@@ -676,9 +676,39 @@ fn open_memory_boost_dialog(parent_win: Option<&Window>) {
     btn_row.append(&cancel_btn);
     btn_row.append(&run_btn);
 
+    let top_card = GtkBox::new(Orientation::Vertical, 4);
+    top_card.add_css_class("preview-card");
+    top_card.append(
+        &Label::builder()
+            .label("TOP MEMORY PROCESSES")
+            .css_classes(["cpu-brand"])
+            .halign(Align::Start)
+            .build(),
+    );
+    for p in crate::backend::memory::TopProcess::list_top(5) {
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        row.append(
+            &Label::builder()
+                .label(format!("{} ({})", p.name, p.pid))
+                .css_classes(["preview-key"])
+                .halign(Align::Start)
+                .hexpand(true)
+                .build(),
+        );
+        row.append(
+            &Label::builder()
+                .label(format!("{:.0} MB", p.rss_mb))
+                .css_classes(["preview-val"])
+                .halign(Align::End)
+                .build(),
+        );
+        top_card.append(&row);
+    }
+
     vbox.append(&title);
     vbox.append(&desc);
     vbox.append(&card);
+    vbox.append(&top_card);
     vbox.append(&pwd_entry);
     vbox.append(&btn_row);
     dialog.set_child(Some(&vbox));
