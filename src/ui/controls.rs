@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::backend::{ApplyError, BackendManager, Profile};
 use crate::config;
-use crate::ui::{custom_setup, spotlight};
+use crate::ui::custom_setup;
 
 thread_local! {
     static ACTIVE_BUTTON: RefCell<Option<Button>> = const { RefCell::new(None) };
@@ -75,19 +75,6 @@ fn mark_button_active(btn: &Button) {
         btn.add_css_class("mode-btn-active");
         *cell.borrow_mut() = Some(btn.clone());
     });
-}
-
-fn setup_magnetic_button(btn: &Button) {
-    let btn_weak = btn.downgrade();
-    spotlight::apply(
-        btn,
-        std::boxed::Box::new(move || {
-            btn_weak
-                .upgrade()
-                .map(|b| ACTIVE_BUTTON.with(|cell| cell.borrow().as_ref() == Some(&b)))
-                .unwrap_or(false)
-        }),
-    );
 }
 
 /// Modern glass-themed confirmation dialog displaying exact `before → after`
@@ -496,7 +483,6 @@ pub fn create() -> Box {
     ];
 
     for (btn, profile) in &dock_btns {
-        setup_magnetic_button(btn);
         let (title, desc) = profile_meta(*profile);
         let prof = *profile;
         btn.connect_clicked(clone!(@weak main_vbox, @strong btn => move |_| {

@@ -7,7 +7,7 @@ use gtk4::{
 use crate::backend::{BackendManager, CustomConfig, GpuMode};
 
 fn col_card(title: &str) -> GtkBox {
-    let card = GtkBox::new(Orientation::Vertical, 8);
+    let card = GtkBox::new(Orientation::Vertical, 5);
     card.add_css_class("custom-col-card");
     card.set_hexpand(true);
     let lbl = Label::builder()

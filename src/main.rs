@@ -80,19 +80,19 @@ fn main() -> ExitCode {
         let window = gtk4::ApplicationWindow::builder()
             .application(app)
             .title("Power Axiom")
-            .default_width(1040)
-            .default_height(860)
+            .default_width(980)
+            .default_height(720)
             .build();
 
         let rx = receiver.borrow_mut().take().expect("App activated twice?");
 
-        let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
-        root_box.set_halign(gtk4::Align::Center);
-        root_box.set_valign(gtk4::Align::Start);
-        root_box.set_margin_top(24);
-        root_box.set_margin_bottom(24);
-        root_box.set_margin_start(20);
-        root_box.set_margin_end(20);
+        let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        root_box.set_halign(gtk4::Align::Fill);
+        root_box.set_valign(gtk4::Align::Fill);
+        root_box.set_margin_top(14);
+        root_box.set_margin_bottom(14);
+        root_box.set_margin_start(18);
+        root_box.set_margin_end(18);
 
         let dashboard_widget = ui::dashboard::create(rx);
         root_box.append(&dashboard_widget);

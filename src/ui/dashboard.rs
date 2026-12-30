@@ -751,7 +751,7 @@ fn build_cpu_panel() -> (GtkBox, Label, Label, Label, Label, FlowBox) {
         .hscrollbar_policy(PolicyType::Never)
         .vscrollbar_policy(PolicyType::Automatic)
         .child(&flow_box)
-        .height_request(265)
+        .height_request(198)
         .build();
 
     let cores_wrapper = GtkBox::new(Orientation::Vertical, 0);
@@ -1199,7 +1199,7 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
 
     let main_box = CenterBox::new();
     main_box.add_css_class("glass-monitor");
-    main_box.set_size_request(830, 420);
+    main_box.set_hexpand(true);
 
     let (left_sec, cpu_brand_lbl, total_cpu_lbl, max_freq_lbl, cpu_pwr_lbl, flow_box) =
         build_cpu_panel();

@@ -3,41 +3,41 @@
 @define-color secondary_color rgba(0, 229, 255, 0.25);
 
 window {
-    background-color: #0a0a0a;
-    color: #ffffff;
+    background-color: #0b0d12;
+    color: #f1f5f9;
 }
 
 /* ================= UI COMPONENTS ================= */
 .glass-monitor {
-    background: linear-gradient(135deg, rgba(25,25,25,0.88) 0%, rgba(15,15,15,0.96) 100%);
-    border: 1px solid rgba(255,255,255,0.08);
-    border-radius: 36px;
-    padding: 25px;
-    box-shadow: 0 15px 50px rgba(0,0,0,0.6);
+    background-color: #12161f;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 22px;
+    padding: 14px 16px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
 }
 
 .cpu-box {
-    background-color: rgba(0,0,0,0.18);
-    border: 1px solid @secondary_color;
-    border-radius: 24px;
-    padding: 18px;
+    background-color: #181d28;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 16px;
+    padding: 12px;
 }
 
 .cpu-brand {
-    font-size: 11px;
+    font-size: 10px;
     color: @primary_color;
-    font-weight: bold;
-    margin-bottom: 12px;
+    font-weight: 800;
+    margin-bottom: 6px;
     text-transform: uppercase;
     letter-spacing: 1px;
 }
 
 .cores-wrapper {
-    border: 1px solid rgba(255,255,255,0.05);
-    border-radius: 12px;
-    padding: 10px;
-    background-color: rgba(0,0,0,0.22);
-    margin-bottom: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 10px;
+    padding: 6px;
+    background-color: rgba(0, 0, 0, 0.25);
+    margin-bottom: 6px;
 }
 
 .dash-title {
@@ -128,8 +128,8 @@ window {
 }
 
 .gpu-bar-overlay {
-    min-height: 150px;
-    margin: 8px;
+    min-height: 112px;
+    margin: 6px;
 }
 
 .gpu-bar {
@@ -196,65 +196,66 @@ window {
     color: #ffffff;
 }
 
-/* ================= 3D TACTILE 4-MODE DOCK ================= */
+/* ================= MINIMAL FAST 4-MODE DOCK (ZERO-LAG NATIVE CSS) ================= */
 .mode-dock {
-    background: linear-gradient(180deg, rgba(22, 24, 32, 0.90) 0%, rgba(12, 13, 18, 0.95) 100%);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-top-color: rgba(255, 255, 255, 0.14);
-    border-radius: 24px;
-    padding: 12px 14px;
-    min-width: 830px;
-    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    background-color: #12161f;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 18px;
+    padding: 8px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.40);
 }
 
 .mode-btn {
-    min-height: 58px;
-    background: linear-gradient(180deg, rgba(36, 40, 52, 0.92) 0%, rgba(19, 21, 28, 0.96) 100%);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-top-color: rgba(255, 255, 255, 0.18);
-    border-bottom-color: rgba(0, 0, 0, 0.65);
-    border-radius: 16px;
-    color: #dbe3ee;
+    min-height: 44px;
+    background: linear-gradient(180deg, #212736 0%, #171c26 100%);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-top-color: rgba(255, 255, 255, 0.16);
+    border-radius: 12px;
+    color: #cbd5e1;
     font-weight: 700;
-    font-size: 14px;
-    padding: 10px 18px;
-    box-shadow: 0 6px 14px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.10);
-    transition: border-color 0.22s ease, box-shadow 0.22s ease, color 0.22s ease, background 0.22s ease;
+    font-size: 13px;
+    padding: 6px 14px;
+    box-shadow: 0 3px 8px rgba(0, 0, 0, 0.35);
+    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
 }
 
 .mode-btn:hover {
+    background: linear-gradient(180deg, #2a3245 0%, #1f2634 100%);
     color: #ffffff;
-    border-color: @secondary_color;
-    border-top-color: @primary_color;
-    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.52), 0 0 18px @secondary_color, inset 0 1px 0 rgba(255, 255, 255, 0.18);
+    border-color: @primary_color;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.42), 0 0 12px @secondary_color;
+}
+
+.mode-btn:active {
+    background: #141821;
+    box-shadow: inset 0 2px 6px rgba(0, 0, 0, 0.5);
 }
 
 .mode-btn-active {
-    background: linear-gradient(180deg, alpha(@primary_color, 0.26) 0%, alpha(@primary_color, 0.10) 100%);
+    background: linear-gradient(180deg, alpha(@primary_color, 0.28) 0%, alpha(@primary_color, 0.12) 100%);
     border: 1.5px solid @primary_color;
     color: #ffffff;
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.5), 0 0 24px @secondary_color, inset 0 1px 0 rgba(255, 255, 255, 0.22);
+    box-shadow: 0 0 16px @secondary_color;
 }
 
 .mode-btn-active:hover {
     border-color: #ffffff;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55), 0 0 28px @secondary_color, inset 0 1px 0 rgba(255, 255, 255, 0.28);
+    box-shadow: 0 0 20px @secondary_color;
 }
 
 .custom-inline-panel {
-    background: linear-gradient(180deg, rgba(20, 22, 28, 0.90) 0%, rgba(12, 13, 18, 0.96) 100%);
-    border: 1px solid @secondary_color;
-    border-radius: 22px;
-    padding: 16px 20px;
-    min-width: 830px;
-    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+    background-color: #12161f;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 18px;
+    padding: 12px 14px;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.40);
 }
 
 .custom-col-card {
-    background-color: rgba(0, 0, 0, 0.22);
-    border: 1px solid rgba(255, 255, 255, 0.06);
-    border-radius: 14px;
-    padding: 12px 14px;
+    background-color: #181d28;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 12px;
+    padding: 10px 12px;
 }
 
 .tool-ok {
@@ -348,10 +349,10 @@ window {
 }
 
 .theme-section-container {
-    border: 1px solid @secondary_color;
-    border-radius: 16px;
-    padding: 15px;
-    background-color: rgba(0,0,0,0.18);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 14px;
+    padding: 14px 16px;
+    background-color: #181d28;
 }
 
 /* ================= SETTINGS & DIALOGS ================= */
@@ -460,7 +461,9 @@ window {
 }
 
 .settings-row-layout {
-    margin-top: 10px;
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
 }
 
 .app-about-value {
