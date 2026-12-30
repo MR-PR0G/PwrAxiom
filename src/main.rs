@@ -80,8 +80,8 @@ fn main() -> ExitCode {
         let window = gtk4::ApplicationWindow::builder()
             .application(app)
             .title("Power Axiom")
-            .default_width(1050)
-            .default_height(800)
+            .default_width(1020)
+            .default_height(650)
             .build();
 
         let rx = receiver.borrow_mut().take().expect("App activated twice?");

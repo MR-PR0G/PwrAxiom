@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use crate::backend::{ApplyError, BackendManager, Profile};
 use crate::config;
-use crate::ui::{custom_setup, spotlight};
+use crate::ui::custom_setup;
 
 thread_local! {
     static ACTIVE_BUTTON: RefCell<Option<Button>> = const { RefCell::new(None) };
@@ -70,24 +70,11 @@ fn open_info_dialog(parent_win: Option<&Window>, title: &str, text: &str) {
 fn mark_button_active(btn: &Button) {
     ACTIVE_BUTTON.with(|cell| {
         if let Some(old_btn) = cell.borrow_mut().take() {
-            old_btn.remove_css_class("active-planet");
+            old_btn.remove_css_class("rail-segment-active");
         }
-        btn.add_css_class("active-planet");
+        btn.add_css_class("rail-segment-active");
         *cell.borrow_mut() = Some(btn.clone());
     });
-}
-
-fn setup_button_spotlight(btn: &Button) {
-    let btn_weak = btn.downgrade();
-    spotlight::apply(
-        btn,
-        std::boxed::Box::new(move || {
-            if let Some(b) = btn_weak.upgrade() {
-                return ACTIVE_BUTTON.with(|cell| cell.borrow().as_ref() == Some(&b));
-            }
-            false
-        }),
-    );
 }
 
 /// Modern glass-themed confirmation dialog displaying exact `before → after`
@@ -418,72 +405,66 @@ fn apply_profile_async(
     );
 }
 
-pub fn create() -> Box {
-    let main_vbox = Box::new(Orientation::Vertical, 0);
-    let top_box = Box::new(Orientation::Horizontal, 20);
-    top_box.set_halign(Align::Center);
-    top_box.set_valign(Align::Start);
-
-    let btn_custom_setup = Button::builder()
-        .label("Custom\nSetup")
-        .css_classes(["planet", "planet-left"])
-        .margin_top(45)
-        .focusable(false)
-        .build();
-    let btn_balanced = Button::builder()
-        .label("Balanced")
-        .css_classes(["planet"])
-        .margin_top(0)
-        .focusable(false)
-        .build();
-    let btn_perf = Button::builder()
-        .label("Performance")
-        .css_classes(["planet", "planet-right"])
-        .margin_top(45)
-        .focusable(false)
-        .build();
-
-    for btn in [&btn_custom_setup, &btn_balanced, &btn_perf] {
-        if let Some(child) = btn.child() {
-            if let Ok(label) = child.downcast::<Label>() {
-                label.set_justify(gtk4::Justification::Center);
-            }
-        }
-        setup_button_spotlight(btn);
+fn profile_caption(profile: Profile) -> &'static str {
+    match profile {
+        Profile::UltraSave => "Ultra Save — 45% CPU cap, Turbo off, deep bus & iGPU power saving",
+        Profile::Save => "Save — 75% CPU cap, power-efficiency EPP, USB/Wi-Fi saving",
+        Profile::Balanced => "Balanced — Adaptive dynamic scaling across CPU, GPU, and I/O",
+        Profile::Performance => "Performance — Full clocks, Turbo on, low-latency throughput",
+        Profile::Custom => "Custom Setup — User-defined safety-bounded hardware overrides",
     }
+}
 
-    top_box.append(&btn_custom_setup);
-    top_box.append(&btn_balanced);
-    top_box.append(&btn_perf);
+pub fn create() -> Box {
+    let main_vbox = Box::new(Orientation::Vertical, 10);
+    main_vbox.set_halign(Align::Center);
+    main_vbox.set_margin_top(6);
 
-    let bottom_box = Box::new(Orientation::Horizontal, 50);
-    bottom_box.set_halign(Align::Center);
-    bottom_box.set_margin_top(25);
+    let rail = Box::new(Orientation::Horizontal, 6);
+    rail.add_css_class("profile-rail");
+    rail.set_halign(Align::Center);
+    rail.set_homogeneous(true);
 
     let btn_ultra_save = Button::builder()
-        .label("Ultra\nSave")
-        .css_classes(["planet"])
+        .label("Ultra Save")
+        .css_classes(["rail-segment"])
         .focusable(false)
         .build();
     let btn_save = Button::builder()
         .label("Save")
-        .css_classes(["planet"])
+        .css_classes(["rail-segment"])
+        .focusable(false)
+        .build();
+    let btn_balanced = Button::builder()
+        .label("Balanced")
+        .css_classes(["rail-segment"])
+        .focusable(false)
+        .build();
+    let btn_perf = Button::builder()
+        .label("Performance")
+        .css_classes(["rail-segment"])
+        .focusable(false)
+        .build();
+    let btn_custom_setup = Button::builder()
+        .label("Custom")
+        .css_classes(["rail-segment"])
         .focusable(false)
         .build();
 
-    for btn in [&btn_ultra_save, &btn_save] {
-        if let Some(child) = btn.child() {
-            if let Ok(label) = child.downcast::<Label>() {
-                label.set_justify(gtk4::Justification::Center);
-            }
-        }
-        setup_button_spotlight(btn);
-    }
+    rail.append(&btn_ultra_save);
+    rail.append(&btn_save);
+    rail.append(&btn_balanced);
+    rail.append(&btn_perf);
+    rail.append(&btn_custom_setup);
 
-    bottom_box.append(&btn_ultra_save);
-    bottom_box.append(&btn_save);
+    let saved = config::load_profile();
+    let caption_lbl = Label::builder()
+        .label(profile_caption(saved))
+        .css_classes(["rail-caption"])
+        .halign(Align::Center)
+        .build();
 
-    match config::load_profile() {
+    match saved {
         Profile::Custom => mark_button_active(&btn_custom_setup),
         Profile::Balanced => mark_button_active(&btn_balanced),
         Profile::Performance => mark_button_active(&btn_perf),
@@ -491,11 +472,13 @@ pub fn create() -> Box {
         Profile::Save => mark_button_active(&btn_save),
     }
 
-    btn_custom_setup.connect_clicked(clone!(@weak main_vbox, @strong btn_custom_setup => move |_| {
+    btn_custom_setup.connect_clicked(clone!(@weak main_vbox, @weak caption_lbl, @strong btn_custom_setup => move |_| {
         let root_w = main_vbox.root().and_then(|r| r.downcast::<Window>().ok());
         let parent_clone = main_vbox.clone();
         let btn_clone = btn_custom_setup.clone();
+        let cap_clone = caption_lbl.clone();
         custom_setup::open(root_w.as_ref(), move || {
+            cap_clone.set_label(profile_caption(Profile::Custom));
             open_confirm_profile_dialog(
                 &parent_clone,
                 &btn_clone,
@@ -506,7 +489,8 @@ pub fn create() -> Box {
         });
     }));
 
-    btn_perf.connect_clicked(clone!(@weak main_vbox, @strong btn_perf => move |_| {
+    btn_perf.connect_clicked(clone!(@weak main_vbox, @weak caption_lbl, @strong btn_perf => move |_| {
+        caption_lbl.set_label(profile_caption(Profile::Performance));
         open_confirm_profile_dialog(
             &main_vbox,
             &btn_perf,
@@ -516,7 +500,8 @@ pub fn create() -> Box {
         );
     }));
 
-    btn_save.connect_clicked(clone!(@weak main_vbox, @strong btn_save => move |_| {
+    btn_save.connect_clicked(clone!(@weak main_vbox, @weak caption_lbl, @strong btn_save => move |_| {
+        caption_lbl.set_label(profile_caption(Profile::Save));
         open_confirm_profile_dialog(
             &main_vbox,
             &btn_save,
@@ -526,7 +511,8 @@ pub fn create() -> Box {
         );
     }));
 
-    btn_balanced.connect_clicked(clone!(@weak main_vbox, @strong btn_balanced => move |_| {
+    btn_balanced.connect_clicked(clone!(@weak main_vbox, @weak caption_lbl, @strong btn_balanced => move |_| {
+        caption_lbl.set_label(profile_caption(Profile::Balanced));
         open_confirm_profile_dialog(
             &main_vbox,
             &btn_balanced,
@@ -536,7 +522,8 @@ pub fn create() -> Box {
         );
     }));
 
-    btn_ultra_save.connect_clicked(clone!(@weak main_vbox, @strong btn_ultra_save => move |_| {
+    btn_ultra_save.connect_clicked(clone!(@weak main_vbox, @weak caption_lbl, @strong btn_ultra_save => move |_| {
+        caption_lbl.set_label(profile_caption(Profile::UltraSave));
         open_confirm_profile_dialog(
             &main_vbox,
             &btn_ultra_save,
@@ -546,7 +533,7 @@ pub fn create() -> Box {
         );
     }));
 
-    main_vbox.append(&top_box);
-    main_vbox.append(&bottom_box);
+    main_vbox.append(&rail);
+    main_vbox.append(&caption_lbl);
     main_vbox
 }

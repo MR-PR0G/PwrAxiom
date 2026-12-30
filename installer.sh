@@ -156,6 +156,9 @@ fi
 if [ -f "./packaging/pwraxiom-daemon.service" ]; then
     mkdir -p /usr/lib/systemd/user
     install -m 644 "./packaging/pwraxiom-daemon.service" /usr/lib/systemd/user/pwraxiom-daemon.service
+    if [ -n "${SUDO_USER:-}" ] && command -v systemctl &> /dev/null; then
+        su - "$SUDO_USER" -c "systemctl --user daemon-reload" 2>/dev/null || true
+    fi
 else
     echo -e "${YELLOW}Warning: ./packaging/pwraxiom-daemon.service not found. Skipping daemon unit install.${NC}"
 fi

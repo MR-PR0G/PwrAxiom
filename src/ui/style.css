@@ -163,7 +163,89 @@ window {
     letter-spacing: 0.5px;
 }
 
-/* ================= PROFILE BUTTONS (PLANETS) ================= */
+/* ================= HEADER BAR & CORNER SETTINGS ================= */
+.top-header-bar {
+    padding: 0 6px 6px 6px;
+}
+
+.app-header-title {
+    font-size: 13px;
+    font-weight: 800;
+    color: @primary_color;
+    letter-spacing: 1.8px;
+}
+
+.settings-corner-btn {
+    border-radius: 12px;
+    min-width: 38px;
+    min-height: 36px;
+    background-image: none;
+    background-color: rgba(25, 25, 32, 0.85);
+    border: 1px solid @secondary_color;
+    color: #ffffff;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease, background-color 0.2s ease;
+}
+
+.settings-corner-btn:hover {
+    border-color: @primary_color;
+    background-color: rgba(34, 34, 44, 0.95);
+    box-shadow: 0 0 14px @secondary_color;
+}
+
+.settings-corner-btn image {
+    color: #ffffff;
+}
+
+/* ================= MODERN PROFILE RAIL (SEGMENTED SWITCHER) ================= */
+.profile-rail {
+    background-color: rgba(14, 14, 20, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 22px;
+    padding: 6px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+
+.rail-segment {
+    min-width: 142px;
+    min-height: 48px;
+    background-image: none;
+    background-color: transparent;
+    border: 1px solid transparent;
+    border-radius: 16px;
+    color: #cbd5e1;
+    font-weight: 700;
+    font-size: 13px;
+    padding: 6px 14px;
+    transition: background-color 0.22s ease, color 0.22s ease, box-shadow 0.22s ease, border-color 0.22s ease;
+}
+
+.rail-segment:hover {
+    background-color: rgba(255, 255, 255, 0.06);
+    color: #ffffff;
+}
+
+.rail-segment-active {
+    background-image: none;
+    background-color: @primary_color;
+    color: #05070a;
+    border: 1px solid @primary_color;
+    box-shadow: 0 0 20px @secondary_color, 0 4px 14px rgba(0, 0, 0, 0.4);
+}
+
+.rail-segment-active:hover {
+    background-color: @primary_color;
+    color: #05070a;
+    border-color: #ffffff;
+    box-shadow: 0 0 26px @secondary_color, 0 4px 16px rgba(0, 0, 0, 0.45);
+}
+
+.rail-caption {
+    font-size: 12px;
+    color: #8b95a5;
+    font-weight: 500;
+}
+
+/* ================= PROFILE BUTTONS (LEGACY FALLBACK) ================= */
 .planet {
     min-width: 210px;
     min-height: 130px;

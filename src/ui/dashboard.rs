@@ -1273,19 +1273,31 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
         }),
     );
 
-    container.append(&main_box);
+    let header_bar = GtkBox::new(Orientation::Horizontal, 10);
+    header_bar.add_css_class("top-header-bar");
+
+    let header_title = Label::builder()
+        .label("POWER AXIOM")
+        .css_classes(["app-header-title"])
+        .halign(Align::Start)
+        .hexpand(true)
+        .build();
 
     let toggle_btn = ToggleButton::builder()
-        .halign(Align::Center)
-        .css_classes(["toggle-arrow"])
+        .halign(Align::End)
+        .tooltip_text("Settings & Theme")
+        .css_classes(["settings-corner-btn"])
         .icon_name("preferences-system-symbolic")
         .build();
 
+    header_bar.append(&header_title);
+    header_bar.append(&toggle_btn);
+
     let revealer = Revealer::builder()
         .transition_type(RevealerTransitionType::SlideDown)
-        .transition_duration(400)
+        .transition_duration(300)
         .margin_top(4)
-        .margin_bottom(15)
+        .margin_bottom(10)
         .build();
 
     let open_dialog_hook: settings::DialogFn =
@@ -1299,11 +1311,11 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
     toggle_btn.connect_toggled(clone!(@weak revealer => move |btn| {
         let is_active = btn.is_active();
         revealer.set_reveal_child(is_active);
-        btn.set_icon_name("preferences-system-symbolic");
     }));
 
-    container.append(&toggle_btn);
+    container.append(&header_bar);
     container.append(&revealer);
+    container.append(&main_box);
 
     container
 }
