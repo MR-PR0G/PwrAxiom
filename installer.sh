@@ -1,16 +1,16 @@
 #!/usr/bin/env bash
 
-set -e
+set -euo pipefail
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
 YELLOW='\033[0;33m'
 BLUE='\033[0;34m'
-NC='\033[0;3m'
+NC='\033[0m'
 BOLD='\033[1m'
 
 echo -e "${BLUE}${BOLD}=========================================${NC}"
-echo -e "${BLUE}${BOLD}       Power Axiom Installer v0.2.0      ${NC}"
+echo -e "${BLUE}${BOLD}       Power Axiom Installer v0.3.0      ${NC}"
 echo -e "${BLUE}${BOLD}=========================================${NC}"
 
 if [ "$EUID" -ne 0 ]; then
@@ -18,98 +18,124 @@ if [ "$EUID" -ne 0 ]; then
     exit 1
 fi
 
-BINARY_SRC="./target/release/power_axiom"
+BINARY_SRC="./power_axiom"
 if [ ! -f "$BINARY_SRC" ]; then
-    echo -e "${RED}Error: Release binary not found at $BINARY_SRC${NC}"
-    echo -e "${YELLOW}Please run 'cargo build --release' first.${NC}"
+    BINARY_SRC="./target/release/power_axiom"
+fi
+
+if [ ! -f "$BINARY_SRC" ]; then
+    echo -e "${RED}Error: Release binary not found at ./power_axiom or ./target/release/power_axiom${NC}"
     exit 1
 fi
 
+echo -e "${BLUE}Terminating any running instances...${NC}"
+pkill -9 -x "pwraxiom|power_axiom|pwraxiom-core" 2>/dev/null || true
+
 echo -e "${BLUE}Detecting Linux distribution...${NC}"
 if [ -f /etc/os-release ]; then
+    # shellcheck source=/dev/null
     . /etc/os-release
-    OS_ID=$ID
-    OS_LIKE=$ID_LIKE
+    OS_ID="${ID:-unknown}"
+    OS_LIKE="${ID_LIKE:-}"
 else
     echo -e "${RED}Error: Could not detect OS version.${NC}"
     exit 1
 fi
 
 install_deps() {
-    local pkgs_arch=("gtk4" "glib2" "libdrm" "egl-wayland" "mesa" "cairo" "pango" "graphene" "dbus" "pciutils" "cpupower" "polkit")
-    local pkgs_debian=("libgtk-4-dev" "libglib2.0-dev" "libdrm-dev" "libvulkan1" "libegl-wayland1" "pciutils" "linux-cpupower" "policykit-1")
-    local pkgs_fedora=("gtk4-devel" "glib2-devel" "libdrm-devel" "vulkan-loader" "pciutils" "kernel-tools" "polkit")
+    local pkgs_arch=("gtk4" "glib2" "libdrm" "mesa" "cairo" "pango" "graphene" "dbus" "pciutils" "polkit" "curl")
+    local pkgs_debian=("libgtk-4-1" "libglib2.0-0t64" "libdrm2" "libvulkan1" "pciutils" "pkexec" "polkitd" "curl")
+    local pkgs_fedora=("gtk4" "glib2" "libdrm" "vulkan-loader" "pciutils" "polkit" "curl")
+    local pkgs_suse=("libgtk-4-1" "libglib-2_0-0" "libdrm2" "libvulkan1" "pciutils" "polkit" "curl")
 
     case "$OS_ID" in
-        arch|manjaro|endeavouros)
+        arch|manjaro|endeavouros|cachyos)
             echo -e "${GREEN}Detected Arch-based system.${NC}"
             pacman -S --needed --noconfirm "${pkgs_arch[@]}"
             ;;
-        ubuntu|debian|pop|mint)
+        ubuntu|debian|pop|linuxmint|zorin)
             echo -e "${GREEN}Detected Debian/Ubuntu-based system.${NC}"
             apt-get update
-            apt-get install -y "${pkgs_debian[@]}"
+            if apt-cache show libglib2.0-0t64 &>/dev/null && apt-cache show pkexec &>/dev/null; then
+                apt-get install -y "${pkgs_debian[@]}"
+            else
+                apt-get install -y libgtk-4-1 libglib2.0-0 libdrm2 libvulkan1 pciutils policykit-1 curl
+            fi
             ;;
-        fedora|rhel|centos)
+        fedora|rhel|centos|rocky|almalinux)
             echo -e "${GREEN}Detected Fedora/RHEL-based system.${NC}"
             dnf install -y "${pkgs_fedora[@]}"
+            ;;
+        opensuse*|sles)
+            echo -e "${GREEN}Detected openSUSE-based system.${NC}"
+            zypper --non-interactive install "${pkgs_suse[@]}"
             ;;
         *)
             if [[ "$OS_LIKE" == *"arch"* ]]; then
                 pacman -S --needed --noconfirm "${pkgs_arch[@]}"
             elif [[ "$OS_LIKE" == *"debian"* || "$OS_LIKE" == *"ubuntu"* ]]; then
                 apt-get update
-                apt-get install -y "${pkgs_debian[@]}"
+                if apt-cache show libglib2.0-0t64 &>/dev/null && apt-cache show pkexec &>/dev/null; then
+                    apt-get install -y "${pkgs_debian[@]}"
+                else
+                    apt-get install -y libgtk-4-1 libglib2.0-0 libdrm2 libvulkan1 pciutils policykit-1 curl
+                fi
             elif [[ "$OS_LIKE" == *"fedora"* || "$OS_LIKE" == *"rhel"* ]]; then
                 dnf install -y "${pkgs_fedora[@]}"
+            elif [[ "$OS_LIKE" == *"suse"* ]]; then
+                zypper --non-interactive install "${pkgs_suse[@]}"
             else
-                echo -e "${YELLOW}Warning: Unsupported distribution. Skipping core dependency installation.${NC}"
+                echo -e "${YELLOW}Warning: Unsupported distribution (${OS_ID}). Ensure GTK4 runtime, polkit (pkexec), and curl are installed.${NC}"
             fi
             ;;
     esac
 }
 
-echo -e "${BLUE}Installing core system dependencies...${NC}"
+echo -e "${BLUE}Installing core runtime dependencies...${NC}"
 install_deps
 
 echo -e ""
 echo -e "${YELLOW}${BOLD}Optional GPU Monitoring Dependency${NC}"
-read -p "Do you want to install NVIDIA driver dependencies for GPU monitoring? (y/N): " -n 1 -r
+read -r -p "Do you want to install NVIDIA driver utilities for GPU monitoring? (y/N): " REPLY || REPLY="n"
 echo ""
-if [[ $REPLY =~ ^[Yy]$ ]]; then
+if [[ "$REPLY" =~ ^[Yy]$ ]]; then
     echo -e "${BLUE}Installing NVIDIA components...${NC}"
     case "$OS_ID" in
-        arch|manjaro|endeavouros) pacman -S --needed --noconfirm nvidia nvidia-utils ;;
-        ubuntu|debian|pop|mint) apt-get install -y libnvidia-compute-bg ;;
-        fedora|rhel|centos) dnf install -y xorg-x11-drv-nvidia-cuda ;;
+        arch|manjaro|endeavouros|cachyos)
+            if command -v nvidia-smi &> /dev/null || pacman -Qq nvidia-utils &> /dev/null || pacman -Qq nvidia-open &> /dev/null; then
+                echo -e "${GREEN}NVIDIA driver utilities are already installed.${NC}"
+            else
+                pacman -S --needed --noconfirm nvidia-utils || echo -e "${YELLOW}Warning: Could not install nvidia-utils. Skipping...${NC}"
+            fi
+            ;;
+        ubuntu|debian|pop|linuxmint|zorin)
+            apt-get install -y nvidia-utils-550 || apt-get install -y nvidia-utils-535 || apt-get install -y nvidia-smi || true
+            ;;
+        fedora|rhel|centos|rocky|almalinux)
+            dnf install -y xorg-x11-drv-nvidia-cuda-libs || true
+            ;;
+        *)
+            echo -e "${YELLOW}Please install NVIDIA utilities manually for your distribution if needed.${NC}"
+            ;;
     esac
 else
     echo -e "${YELLOW}Skipped NVIDIA component installation.${NC}"
 fi
 
-echo -e "${BLUE}Copying executable to /usr/local/bin...${NC}"
-cp "$BINARY_SRC" /usr/local/bin/pwraxiom-core
-chmod +x /usr/local/bin/pwraxiom-core
-
-echo -e "${BLUE}Creating graphical privilege wrapper...${NC}"
-cat << 'EOF' > /usr/local/bin/pwraxiom
-#!/usr/bin/env bash
-
-APP_EXEC="/usr/local/bin/pwraxiom-core"
-
-if command -v pkexec &> /dev/null; then
-    pkexec env DISPLAY="$DISPLAY" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" "$APP_EXEC"
-else
-    if command -v xhost &> /dev/null; then
-        xhost +si:localuser:root > /dev/null 2>&1
-        sudo -E dbus-run-session "$APP_EXEC"
-    else
-        sudo "$APP_EXEC"
-    fi
-fi
+echo -e "${BLUE}Configuring read-only sensor udev rules...${NC}"
+# Note: cpufreq write permissions are intentionally NOT relaxed globally.
+# Profile changes run with explicit Polkit (pkexec) authorization.
+cat << 'EOF' > /etc/udev/rules.d/99-pwraxiom.rules
+SUBSYSTEM=="hwmon", ACTION=="add", RUN+="/bin/chmod -R a+r /sys/class/hwmon"
 EOF
 
-chmod +x /usr/local/bin/pwraxiom
+udevadm control --reload-rules || true
+udevadm trigger --subsystem-match=hwmon || true
+
+echo -e "${BLUE}Copying executable to /usr/local/bin/pwraxiom...${NC}"
+rm -f /usr/local/bin/pwraxiom-core /usr/local/bin/pwraxiom
+cp "$BINARY_SRC" /usr/local/bin/pwraxiom
+chmod 755 /usr/local/bin/pwraxiom
 
 ICON_SRC="./pwraxiomicon.png"
 ICON_DEST="/usr/share/icons/hicolor/256x256/apps/pwraxiom.png"
@@ -117,13 +143,16 @@ if [ -f "$ICON_SRC" ]; then
     echo -e "${BLUE}Installing application icon...${NC}"
     mkdir -p /usr/share/icons/hicolor/256x256/apps/
     cp "$ICON_SRC" "$ICON_DEST"
+    if command -v gtk-update-icon-cache &> /dev/null; then
+        gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
+    fi
 else
     echo -e "${YELLOW}Warning: Icon file pwraxiomicon.png not found. Skipping icon copy.${NC}"
 fi
 
 echo -e "${BLUE}Creating Desktop Entry shortcut...${NC}"
 DESKTOP_ENTRY="/usr/share/applications/pwraxiom.desktop"
-cat << EOF > "$DESKTOP_ENTRY"
+cat << 'EOF' > "$DESKTOP_ENTRY"
 [Desktop Entry]
 Version=1.0
 Type=Application
@@ -136,15 +165,15 @@ Categories=System;Monitor;GTK;
 StartupNotify=true
 EOF
 
-chmod +x "$DESKTOP_ENTRY"
+chmod 644 "$DESKTOP_ENTRY"
 
 if command -v update-desktop-database &> /dev/null; then
-    update-desktop-database /usr/share/applications
+    update-desktop-database /usr/share/applications || true
 fi
 
 echo -e ""
 echo -e "${GREEN}${BOLD}=========================================${NC}"
 echo -e "${GREEN}${BOLD}   Power Axiom Installed Successfully!   ${NC}"
 echo -e "${GREEN}${BOLD}=========================================${NC}"
-echo -e "${YELLOW}You can now run the app via terminal using: ${BOLD}pwraxiom${NC}"
-echo -e "${YELLOW}Or find it in your desktop applications menu.${NC}"
+echo -e "${YELLOW}Run via terminal: ${BOLD}pwraxiom${NC}"
+echo -e "${YELLOW}Or launch from your desktop applications menu.${NC}"

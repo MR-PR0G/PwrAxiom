@@ -1,46 +1,15 @@
+/* Default GTK4 theme color definitions (overridden dynamically by the theme provider) */
+@define-color primary_color #00e5ff;
+@define-color secondary_color rgba(0, 229, 255, 0.25);
+
 window {
     background-color: #0a0a0a;
-}
-
-/* ================= THEME DEFINITIONS ================= */
-.theme-cyan {
-    --primary-color: #00e5ff;
-    --secondary-color: rgba(0, 229, 255, 0.25);
-}
-
-.theme-blue {
-    --primary-color: #3b82f6;
-    --secondary-color: rgba(59, 130, 246, 0.25);
-}
-
-.theme-green {
-    --primary-color: #10b981;
-    --secondary-color: rgba(16, 185, 129, 0.25);
-}
-
-.theme-orange {
-    --primary-color: #f59e0b;
-    --secondary-color: rgba(245, 158, 11, 0.25);
-}
-
-.theme-purple {
-    --primary-color: #8b5cf6;
-    --secondary-color: rgba(139, 92, 246, 0.25);
-}
-
-.theme-red {
-    --primary-color: #ef4444;
-    --secondary-color: rgba(239, 68, 68, 0.25);
-}
-
-.theme-pink {
-    --primary-color: #ec4899;
-    --secondary-color: rgba(236, 72, 153, 0.25);
+    color: #ffffff;
 }
 
 /* ================= UI COMPONENTS ================= */
 .glass-monitor {
-    background: linear-gradient(135deg, rgba(25,25,25,0.85) 0%, rgba(15,15,15,0.95) 100%);
+    background: linear-gradient(135deg, rgba(25,25,25,0.88) 0%, rgba(15,15,15,0.96) 100%);
     border: 1px solid rgba(255,255,255,0.08);
     border-radius: 36px;
     padding: 25px;
@@ -48,15 +17,15 @@ window {
 }
 
 .cpu-box {
-    background: rgba(0,0,0,0.15);
-    border: 1px solid var(--secondary-color);
+    background-color: rgba(0,0,0,0.18);
+    border: 1px solid @secondary_color;
     border-radius: 24px;
     padding: 18px;
 }
 
 .cpu-brand {
     font-size: 11px;
-    color: var(--primary-color);
+    color: @primary_color;
     font-weight: bold;
     margin-bottom: 12px;
     text-transform: uppercase;
@@ -67,13 +36,13 @@ window {
     border: 1px solid rgba(255,255,255,0.05);
     border-radius: 12px;
     padding: 10px;
-    background: rgba(0,0,0,0.2);
+    background-color: rgba(0,0,0,0.22);
     margin-bottom: 10px;
 }
 
 .dash-title {
     font-size: 11px;
-    color: #777777;
+    color: #888888;
     font-weight: bold;
     letter-spacing: 1px;
     margin-bottom: 6px;
@@ -87,22 +56,22 @@ window {
 }
 
 .mini-core {
-    background: rgba(255, 255, 255, 0.02);
-    border: 1px solid var(--secondary-color);
+    background-color: rgba(255, 255, 255, 0.03);
+    border: 1px solid @secondary_color;
     border-radius: 8px;
     padding: 6px 10px;
     transition: opacity 0.3s ease, background-color 0.3s ease;
 }
 
 .core-offline {
-    opacity: 0.20;
+    opacity: 0.25;
     background-color: rgba(10, 10, 10, 0.6);
     border-color: rgba(255, 255, 255, 0.03);
 }
 
 .mini-core-lbl {
     font-size: 11px;
-    color: var(--primary-color);
+    color: @primary_color;
     font-weight: bold;
     margin-right: 4px;
 }
@@ -115,28 +84,28 @@ window {
 }
 
 .mem-bar trough {
-    background-color: rgba(255,255,255,0.06);
+    background-color: rgba(255,255,255,0.08);
     border-radius: 6px;
     min-height: 10px;
 }
 
 .mem-bar progress {
-    background-color: var(--primary-color);
+    background-color: @primary_color;
     border-radius: 6px;
     min-height: 10px;
 }
 
 .gpu-container {
-    background: rgba(0,0,0,0.15);
-    border: 1px solid var(--secondary-color);
+    background-color: rgba(0,0,0,0.18);
+    border: 1px solid @secondary_color;
     border-radius: 24px;
     padding: 12px;
     min-width: 270px;
 }
 
 .gpu-card {
-    background: rgba(25,25,25,0.4);
-    border: 1px solid rgba(255,255,255,0.05);
+    background-color: rgba(25,25,25,0.45);
+    border: 1px solid rgba(255,255,255,0.06);
     border-radius: 16px;
     padding: 8px;
     min-width: 110px;
@@ -148,7 +117,7 @@ window {
 
 .gpu-stat-lbl {
     font-size: 10px;
-    color: #666666;
+    color: #777777;
     font-weight: bold;
 }
 
@@ -169,13 +138,13 @@ window {
 
 .gpu-bar trough {
     min-width: 40px;
-    background-color: rgba(255,255,255,0.06);
+    background-color: rgba(255,255,255,0.08);
     border-radius: 12px;
 }
 
 .gpu-bar progress {
     min-width: 40px;
-    background-color: var(--primary-color);
+    background-color: @primary_color;
     border-radius: 12px;
 }
 
@@ -188,24 +157,30 @@ window {
 
 .gpu-name {
     font-size: 11px;
-    color: var(--primary-color);
+    color: @primary_color;
     font-weight: bold;
     margin-top: 8px;
     letter-spacing: 0.5px;
 }
 
+/* ================= PROFILE BUTTONS (PLANETS) ================= */
 .planet {
     min-width: 210px;
     min-height: 130px;
-    background-color: rgba(25, 25, 25, 0.85);
-    border-style: solid;
-    border-width: 1px;
-    border-color: var(--secondary-color);
-    box-shadow: 0 4px 15px rgba(0,0,0,0.4);
+    background-image: none;
+    background-color: rgba(14, 14, 20, 0.94);
+    border: 1.5px solid rgba(255, 255, 255, 0.08);
     color: #ffffff;
     font-weight: bold;
     font-size: 16px;
     border-radius: 32px;
+    transition: border-color 0.25s ease, box-shadow 0.25s ease, background-color 0.25s ease;
+}
+
+.planet:hover {
+    background-color: rgba(22, 22, 32, 0.96);
+    border-color: @primary_color;
+    box-shadow: 0 0 24px @secondary_color, 0 0 8px @secondary_color;
 }
 
 .planet-left {
@@ -217,40 +192,48 @@ window {
 }
 
 .active-planet {
-    border-width: 3px;
-    border-color: var(--primary-color);
-    background-color: rgba(25, 25, 25, 0.85);
-    box-shadow: 0 6px 16px var(--secondary-color);
+    border: 2px solid @primary_color;
+    background-color: rgba(18, 18, 30, 0.96);
+    box-shadow: 0 0 28px @secondary_color, 0 0 12px @secondary_color, inset 0 0 36px rgba(0, 0, 0, 0.35);
 }
 
 .active-planet:hover {
-    box-shadow: 0 6px 16px var(--secondary-color);
+    background-color: rgba(22, 22, 36, 0.97);
+    border-color: #ffffff;
+    box-shadow: 0 0 32px @secondary_color, 0 0 16px @secondary_color, inset 0 0 36px rgba(0, 0, 0, 0.35);
 }
 
-.theme-section-container {
-    border: 1px solid var(--secondary-color);
-    border-radius: 16px;
-    padding: 15px;
-    background: rgba(0,0,0,0.15);
-}
-
+/* ================= THEME COLOR CIRCLES ================= */
 .theme-circle {
     border-radius: 50%;
-    min-width: 22px;
-    min-height: 22px;
-    border: 2px solid rgba(255,255,255,0.2);
+    min-width: 26px;
+    min-height: 26px;
+    border: 2px solid rgba(255, 255, 255, 0.22);
     padding: 0;
-    margin: 4px;
+    margin: 5px;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
 }
 
 .theme-circle:hover {
-    border: 2px solid #ffffff;
-    box-shadow: 0 0 10px var(--primary-color);
+    border-color: #ffffff;
 }
 
+.active-theme-circle {
+    border: 3px solid #ffffff;
+    box-shadow: 0 0 16px @primary_color;
+}
+
+.theme-section-container {
+    border: 1px solid @secondary_color;
+    border-radius: 16px;
+    padding: 15px;
+    background-color: rgba(0,0,0,0.18);
+}
+
+/* ================= SETTINGS & DIALOGS ================= */
 .settings-panel-box {
-    background: rgba(15,15,15,0.96);
-    border: 1px solid var(--secondary-color);
+    background-color: rgba(15,15,15,0.96);
+    border: 1px solid @secondary_color;
     border-radius: 24px;
     box-shadow: 0 15px 40px rgba(0,0,0,0.7);
 }
@@ -259,10 +242,16 @@ window {
     border-radius: 14px;
     min-width: 75px;
     min-height: 38px;
-    margin-top: 15px;
-    background: rgba(25, 25, 25, 0.8);
+    margin-top: 10px;
+    background-image: none;
+    background-color: rgba(25, 25, 25, 0.85);
     box-shadow: 0 4px 14px rgba(0,0,0,0.4);
-    border: 1px solid var(--secondary-color);
+    border: 1px solid @secondary_color;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.toggle-arrow:hover {
+    box-shadow: 0 6px 18px @secondary_color;
 }
 
 .toggle-arrow image {
@@ -270,78 +259,187 @@ window {
 }
 
 .boost-btn-style {
-    background-color: var(--primary-color);
+    background-image: none;
+    background-color: @primary_color;
     color: #000000;
     font-weight: bold;
+    border: none;
     border-radius: 8px;
-    box-shadow: 0 4px 12px var(--secondary-color);
-    transition: all 0.2s ease;
+    padding: 8px 20px;
+    transition: background-color 0.2s ease, box-shadow 0.2s ease;
 }
 
 .boost-btn-style:hover {
     background-color: #ffffff;
-    box-shadow: 0 6px 18px var(--primary-color);
+    color: #000000;
+    box-shadow: 0 0 20px @primary_color, 0 0 8px @primary_color;
 }
 
 .git-btn {
-    background: rgba(255,255,255,0.04);
+    background-image: none;
+    background-color: rgba(255,255,255,0.05);
     color: #ffffff;
-    border: 1px solid rgba(255,255,255,0.1);
+    border: 1px solid rgba(255,255,255,0.12);
     border-radius: 12px;
     font-weight: bold;
     padding: 8px 20px;
-    transition: all 0.2s ease;
+    transition: background-color 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
     font-size: 13px;
 }
 
 .git-btn:hover {
-    background: rgba(255,255,255,0.1);
-    border-color: var(--primary-color);
-    box-shadow: 0 0 15px var(--secondary-color);
+    background-color: rgba(255,255,255,0.12);
+    border-color: @primary_color;
+    box-shadow: 0 0 15px @secondary_color;
 }
 
 .auth-win {
     background-color: #0c0e12;
-    border: 1px solid var(--secondary-color);
+    border: 1px solid @secondary_color;
     border-radius: 24px;
 }
 
 .auth-title {
     font-size: 18px;
     font-weight: 800;
-    color: var(--primary-color);
+    color: @primary_color;
     text-transform: uppercase;
     letter-spacing: 0.5px;
 }
 
 .auth-desc {
     font-size: 13px;
-    color: #a0a5b5;
+    color: #b0b6c6;
 }
 
 .auth-sub {
     font-size: 11px;
-    color: #6c7a89;
+    color: #7c8a99;
     font-weight: 500;
 }
 
 .auth-entry {
-    background: rgba(255, 255, 255, 0.03);
-    border: 1px solid var(--secondary-color);
+    background-color: rgba(255, 255, 255, 0.04);
+    border: 1px solid @secondary_color;
     color: #ffffff;
     border-radius: 10px;
-    padding: 4px;
+    padding: 6px;
 }
 
 .app-info-container {
-    border: 1px solid var(--secondary-color);
+    border: 1px solid @secondary_color;
     border-radius: 16px;
     padding: 15px;
-    background: rgba(0,0,0,0.2);
+    background-color: rgba(0,0,0,0.2);
     margin-left: 35px;
     margin-right: 35px;
 }
 
 .settings-row-layout {
     margin-top: 10px;
+}
+
+.app-about-value {
+    color: @primary_color;
+    font-weight: bold;
+    font-size: 12px;
+}
+
+.custom-row-title {
+    color: #ffffff;
+    font-weight: 600;
+    font-size: 13px;
+}
+
+.preview-card {
+    background-color: rgba(255, 255, 255, 0.03);
+    border: 1px solid @secondary_color;
+    border-radius: 12px;
+    padding: 10px 14px;
+}
+
+.preview-row {
+    padding: 4px 0;
+}
+
+.preview-key {
+    color: #cbd5e1;
+    font-weight: 600;
+    font-size: 12px;
+}
+
+.preview-val {
+    color: @primary_color;
+    font-weight: bold;
+    font-size: 12px;
+}
+
+/* ================= COHESIVE CONTROLS (CUSTOM SETUP) ================= */
+switch {
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 14px;
+    transition: background-color 0.2s ease, border-color 0.2s ease;
+}
+
+switch:checked {
+    background-color: @primary_color;
+    border-color: @primary_color;
+}
+
+switch slider {
+    background-color: #ffffff;
+    border-radius: 50%;
+    min-width: 18px;
+    min-height: 18px;
+}
+
+scale trough {
+    background-color: rgba(255, 255, 255, 0.09);
+    border-radius: 6px;
+    min-height: 6px;
+}
+
+scale highlight {
+    background-color: @primary_color;
+    border-radius: 6px;
+}
+
+scale slider {
+    background-color: #ffffff;
+    border: 2px solid @primary_color;
+    border-radius: 50%;
+    min-width: 16px;
+    min-height: 16px;
+    transition: box-shadow 0.18s ease;
+}
+
+scale slider:hover {
+    box-shadow: 0 0 10px @primary_color;
+}
+
+dropdown > button {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.05);
+    color: #ffffff;
+    border: 1px solid @secondary_color;
+    border-radius: 10px;
+    padding: 5px 12px;
+    transition: border-color 0.2s ease, background-color 0.2s ease;
+}
+
+dropdown > button:hover {
+    background-color: rgba(255, 255, 255, 0.10);
+    border-color: @primary_color;
+}
+
+scrollbar slider {
+    background-color: alpha(@primary_color, 0.35);
+    border-radius: 6px;
+    min-width: 6px;
+    min-height: 24px;
+}
+
+scrollbar slider:hover {
+    background-color: @primary_color;
 }

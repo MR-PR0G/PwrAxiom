@@ -1,18 +1,22 @@
 use std::sync::{Mutex, OnceLock};
+
 use crate::backend::hardware::HardwareManager;
-use crate::backend::profiles::{Profile, ProfileRegistry};
+use crate::backend::profiles::{
+    ApplyError, ApplyReport, CustomConfig, PreviewItem, Profile, ProfileRegistry,
+};
+use crate::config;
 
 pub struct BackendManager {
     current_profile: Profile,
-    password: String,
+    custom_config: CustomConfig,
     hardware: HardwareManager,
 }
 
 impl BackendManager {
     fn new() -> Self {
         Self {
-            current_profile: Profile::Balanced,
-            password: String::new(),
+            current_profile: config::load_profile(),
+            custom_config: config::load_custom_config(),
             hardware: HardwareManager::new(),
         }
     }
@@ -26,20 +30,33 @@ impl BackendManager {
         self.current_profile
     }
 
-    pub fn set_password(&mut self, password: String) {
-        self.password = password;
+    pub fn hardware(&self) -> &HardwareManager {
+        &self.hardware
     }
 
-    pub fn apply_profile(&mut self, profile: Profile) -> Result<(), String> {
-        let pwd = self.password.clone();
-        match profile {
-            Profile::Balanced => ProfileRegistry::apply_balanced(&self.hardware, &pwd)?,
-            Profile::Performance => ProfileRegistry::apply_performance(&self.hardware, &pwd)?,
-            Profile::Save => ProfileRegistry::apply_save(&self.hardware, &pwd)?,
-            Profile::UltraSave => ProfileRegistry::apply_ultrasave(&self.hardware, &pwd)?,
-            Profile::Custom => ProfileRegistry::apply_custom(&self.hardware, &pwd)?,
-        }
+    pub fn custom_config(&self) -> CustomConfig {
+        self.custom_config.clone()
+    }
+
+    pub fn set_custom_config(&mut self, cfg: CustomConfig) {
+        let clamped = cfg.clamped(self.hardware.cpu_count());
+        config::save_custom_config(&clamped);
+        self.custom_config = clamped;
+    }
+
+    pub fn preview_profile(&self, profile: Profile) -> Vec<PreviewItem> {
+        ProfileRegistry::preview(profile, &self.hardware, &self.custom_config)
+    }
+
+    pub fn apply_profile(
+        &mut self,
+        profile: Profile,
+        sudo_password: Option<&str>,
+    ) -> Result<ApplyReport, ApplyError> {
+        let report =
+            ProfileRegistry::apply(profile, &self.hardware, &self.custom_config, sudo_password)?;
         self.current_profile = profile;
-        Ok(())
+        config::save_profile(profile);
+        Ok(report)
     }
 }

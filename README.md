@@ -1,13 +1,11 @@
 # ⚡ Power Axiom
 
-![Version](https://img.shields.io/badge/Version-0.2.0-blue.svg)
+![Version](https://img.shields.io/badge/Version-0.3.0-blue.svg)
 ![Platform](https://img.shields.io/badge/Platform-Linux-lightgrey.svg)
 ![GTK](https://img.shields.io/badge/GUI-GTK4-green.svg)
 ![Rust](https://img.shields.io/badge/Language-Rust-orange.svg)
 
-**Power Axiom** is an advanced, system-level hardware performance and power management utility for Linux. Completely rewritten in **Rust** and powered by a fluid, glassmorphism-inspired **GTK4** interface, it grants users absolute control over their CPU, GPU, and PCIe states.
-
-Whether you need to squeeze every drop of battery life out of your laptop or unleash maximum performance for heavy developer workloads and gaming, Power Axiom configures your Linux kernel parameters safely, instantly, and efficiently.
+**Power Axiom** is an advanced, cross-distribution hardware performance and power management utility for Linux. Built in **Rust** with a cohesive, dark-glass **GTK4** interface, it gives you safe, transparent, daemon-aware control over your CPU, GPU, memory, PCIe, storage, audio, USB, and wireless power states.
 
 ---
 
@@ -32,118 +30,106 @@ Whether you need to squeeze every drop of battery life out of your laptop or unl
   </table>
 </p>
 
+---
 
+## ✨ Key Features (v0.3.0)
+
+* 🎛️ **Smart Hardware Profiles:** Five profiles (`Ultra Save`, `Save`, `Balanced`, `Performance`, and `Custom Setup`) tailored to your exact CPU driver (`intel_pstate`, `amd-pstate-epp`, `intel_cpufreq`, `acpi-cpufreq`, or generic).
+* 🤝 **Daemon-Aware Execution:** Automatically detects and coordinates with `power-profiles-daemon` (`powerprofilesctl`) for passwordless switching, and warns about active daemons (`tuned`, `tlp`).
+* 🔍 **Before → After Confirmation Preview:** Every profile switch opens a modern confirmation dialog displaying exact planned changes (`current → target`) before modifying system parameters.
+* 🛠️ **Unified Custom Setup:** Fine-grained, safety-bounded controls for scaling governor, EPP, max CPU frequency cap (`35%–100%`), Turbo/Boost, optional core cap (`0 = all`), bounded undervolt offset (`-50..0 mV`, applied only if supported/unlocked), display-safe GPU power target, PCIe ASPM, SATA ALPM, USB autosuspend (HID keyboards/mice always excluded), audio power save, Wi-Fi power save, VM writeback, and NMI watchdog.
+* ⚡ **Real Memory Boost:** Inspects live RAM/cache/swap breakdown from `/proc/meminfo` and safely reclaims Linux page/slab cache (`sync && drop_caches=3`) without closing any running applications.
+* 📊 **Accurate Real-Time Monitoring:** Direct `/proc/stat` total and per-core CPU utilization (500ms polling, zero EMA lag on numeric readouts), online-core frequency averaging, RAPL wrap-around handling, and multi-vendor GPU telemetry (NVIDIA / AMD / Intel) via `gatherer` / `nvtop`.
+* 🎨 **GTK4-Native Liquid Glass UI:** Uses `@define-color` and a single reusable `CssProvider` with XDG-compliant persistence (`~/.config/pwraxiom/`), compatible across GTK 4.6–4.18+.
+* 🛡️ **Polkit + Tiling-WM Fallback:** Uses `pkexec` when a Polkit GUI agent is active, and gracefully offers a one-time `sudo` password prompt (never stored) on tiling Wayland compositors like Niri, Hyprland, or Sway.
+* 🐧 **Cross-Distro Installer:** Supports Arch, Debian 13+/Ubuntu, Fedora/RHEL, and openSUSE using runtime packages (no `-dev` bloat) and proper `pkexec`/`polkitd` handling.
 
 ---
 
-
-## ✨ Key Features
-
-* 🎛️ **Hardware Profiles:** Seamlessly switch between high-performance execution, adaptive balance, and aggressive power-saving structures.
-* 📊 **Real-time Monitoring:** Internal **gatherer** engine tracking per-core CPU frequencies, live Package wattage, and multi-vendor GPU metrics (NVIDIA/AMD/Intel) through safe static `nvtop` linkers.
-* 🧠 **Deep Kernel Integration:** Direct communication with Linux power governors, Turbo Boost toggles, and sysfs kernel power parameters.
-* 🎮 **GPU Power States:** Auto-manages discrete GPU runtime states or forces power-down hooks for extreme hardware power preservation.
-* 🎨 **Liquid Glass Aesthetics:** Smooth CSS interaction overlays, dynamic responsive spotlight border animations with boundary clamps, and modern dark-mode layouts.
-* 🛡️ **Polkit Secure Execution:** Safe, sandboxed system-level modifications with live desktop signal integration via D-Bus (`dbus-crossroads`).
-* 🐧 **Cross-Distro Installer:** Automated environment detection and safe binary caching across popular distributions.
-
----
-
-## 🚀 Power Profiles & Customization
+## 🚀 Power Profiles
 
 | Profile | Description |
 | :--- | :--- |
-| ⚡ **Performance** | Applies the kernel `performance` governor, activates Turbo Boost / P-States scaling limits, and allows maximum hardware frequency response. |
-| ⚖️ **Balanced** | Restores the default `schedutil` governor, allowing smooth frequency scaling based on immediate CPU/GPU rendering demands. |
-| 🔋 **Save** | Standard power saving. Applies the `powersave` governor, deactivates Turbo Boost, and optimizes internal links to extend battery runtime. |
-| 🛠️ **Custom Setup** | **[COMING SOON]** Take ultimate control. Design your own hardware profiles by locking down specific clock ranges, undervolting thresholds, custom governor bindings, and dedicated fan curves per application. |
+| ⚡ **Performance** | `performance` governor, Turbo/Boost enabled, high GPU target, `performance` ASPM, `max_performance` SATA ALPM, audio power save disabled, low writeback latency (`500 cs`). |
+| ⚖️ **Balanced** | Dynamic P-State `powersave` + `balance_performance` EPP (or `schedutil` fallback), 100% frequency cap, balanced GPU/ASPM/SATA defaults. |
+| 🔋 **Save** | 75% CPU frequency cap, `balance_power` EPP, low-power GPU target, `min_power` SATA, USB autosuspend (excluding HID), audio & Wi-Fi power save enabled (`3000 cs`). |
+| 🌙 **Ultra Save** | Aggressive laptop battery mode: 45% CPU frequency cap, Turbo/Boost **disabled**, `power` EPP, `powersupersave` ASPM, Intel iGPU capped safely (~45%) / AMD DPM `low`, USB/Audio/Wi-Fi saving, `6000 cs` writeback, NMI watchdog off. |
+| 🛠️ **Custom Setup** | Unified, theme-matched control panel with Reset Defaults, live clamping, and preview-before-apply. |
 
 ---
 
-## 🛠️ Installation 
-1. Go to the [Releases](https://github.com/MR-PR0G/pwraxiom/releases) page and download the latest.
-2. Extract the archive and run the installer:
+## 📥 Installation
+
 ```bash
-tar -xvf power_axiom-v0.2.0-x86_64.tar.gz
-cd power_axiom-v0.2.0
+git clone https://github.com/MR-PR0G/PwrAxiom.git
+cd PwrAxiom
 chmod +x installer.sh
 sudo ./installer.sh
 ```
-The installer will automatically:
-- Detect your Linux distribution (Arch Linux, Debian/Ubuntu, Fedora/RHEL).
-- Install missing runtime dependencies (gtk4, glib2, libdrm, pciutils, cpupower).
-- Provide an interactive prompt to pull hardware-specific components (e.g., proprietary NVIDIA compute modules).
-- Verify and link the tracked standalone production binary directly to your global environment at /usr/local/bin/pwraxiom.
-- Register the custom application vector arts (pwraxiomicon.png) and deploy the official system-wide .desktop workspace shortcut.
-## 💻 Usage
-Once installed globally, you can launch the application directly from your desktop environment's application menu (search for Power Axiom), or invoke it via your terminal interface:
-```
-pwraxiom
-```
-⚠️ Note: Administrative privileges via a Polkit popup window will only be requested dynamically by the system daemon when you actively switch or apply a new hardware power profile.
-## 📂 Project Structure 
-```
-pwraxiom/
-├── Cargo.toml          # Workspace root configuration
-├── Cargo.lock          # Dependency lockfile
-├── installer.sh        # Smart automatic cross-distro setup tool
-├── pwraxiomicon.png    # High-resolution glassmorphism icon
-├── README.md           # Documentation
-├── Demos/              # Visual screenshots & previews for README
-├── src/                # Front-end UI & Application Logic
-│   ├── main.rs         # GTK4 window composition & entry point
-│   ├── backend/        # UI-to-daemon bridge & Polkit IPC handlers
-│   └── ui/             # Glassmorphism CSS, spotlight animations & state listeners
-└── gatherer/           # Core Hardware Engine (Backend Crate)
-    ├── Cargo.toml      # Subsystem library definition
-    ├── build/          # Native C compilation hooks (nvtop integration)
-    ├── 3rdparty/       # External native bindings & submodules
-    └── src/            # Kernel sysfs abstractions, CPU/GPU metric parsers
-```
-## ⚙️ Hacking & Compiling From Source
 
-**For developers, power-users, or package maintainers who prefer local optimizations, strict architecture tailoring, or system auditing, Power Axiom provides a pure Rust workspace. You can rebuild the entire binary target natively in a single stage.**
-
-### 1. Developer Dependencies
-Before building from source, you must install the required native development libraries, C compilers, and graphic subsystem bindings on your host device:
-
-| Distribution | Command to Install Build Dependencies |
-| :--- | :--- |
-| **Arch Linux** | `sudo pacman -S --needed base-devel rust cargo gtk4 glib2 libdrm pciutils cpupower` |
-| **Debian / Ubuntu** | `sudo apt install -y build-essential rustc cargo libgtk-4-dev libglib2.0-dev libdrm-dev pciutils linux-cpupower` |
-| **Fedora / RHEL** | `sudo dnf groupinstall -y "Development Tools" && sudo dnf install -y rust cargo gtk4-devel glib2-devel libdrm-devel pciutils kernel-tools` |
-
-### 2. Native Monolithic Compilation
-**Execute the commands below to purge any existing local build caches and force a high-optimization release profile utilizing Fat LTO (Link-Time Optimization) and single codegen units for maximum code stripping, hardware-specific acceleration, and execution speed:**
+Launch from your application menu (**Power Axiom**) or terminal:
 
 ```bash
-# Flush target work-trees and artifact caches
-cargo clean
+pwraxiom
+```
 
-# Boost allocation limits to prevent compiler stack overflow during deep LLVM optimization passes
-export RUST_MIN_STACK=134217728
+---
 
-# Compile optimized standalone production binary with statically linked low-level C layers
-cargo build --release --all-features
+## ⚙️ Building From Source
+
+### 1. Build Dependencies
+
+| Distribution | Command |
+| :--- | :--- |
+| **Arch Linux** | `sudo pacman -S --needed base-devel rust cargo gtk4 glib2 libdrm dbus pciutils` |
+| **Debian / Ubuntu** | `sudo apt install -y build-essential rustc cargo libgtk-4-dev libglib2.0-dev libdbus-1-dev libdrm-dev pciutils` |
+| **Fedora / RHEL** | `sudo dnf groupinstall -y "Development Tools" && sudo dnf install -y rust cargo gtk4-devel glib2-devel dbus-devel libdrm-devel pciutils` |
+
+### 2. Test & Compile
+
+```bash
+cargo test -p power_axiom
+cargo build -p power_axiom --release
 ```
-### 💡 Pro-Tip (Target Architecture Tailoring):
-To generate an executable highly optimized for your machine's exact CPU architecture (enabling special instruction sets like AVX-512, FMA, etc.), pass the host target flag to the Rust compiler before building:
-```
-RUSTFLAGS="-C target-cpu=native" cargo build --release --all-features
-```
-### 3. Immediate Binary Verification & Testing
-Once completed, the independent native executable will be generated at `target/release/power_axiom`. You can bypass global deployment and test your modifications instantly or manually run the installer to lock down your new build:
-```
-# Execute local target directly with isolated environment testing
-./target/release/power_axiom
-# Or register your custom local build into system-wide binaries via the tracking script
+
+### 3. Install Your Build
+
+```bash
 sudo ./installer.sh
 ```
 
+---
+
+## 📂 Project Structure
+
+```text
+pwraxiom/
+├── Cargo.toml              # Workspace configuration (v0.3.0)
+├── Cargo.lock              # Dependency lockfile
+├── installer.sh            # Cross-distro runtime installer
+├── pwraxiomicon.png        # Application icon
+├── Demos/                  # Screenshots
+├── src/
+│   ├── main.rs             # GTK4 window entry point & startup
+│   ├── config.rs           # XDG-compliant config persistence (theme/profile/custom)
+│   ├── backend/
+│   │   ├── hardware.rs     # Capability probing (CPU driver, EPP, ASPM, GPU, daemons)
+│   │   ├── executor.rs     # Privileged runner (root / pkexec / one-time sudo fallback)
+│   │   ├── profiles.rs     # Profile policy engine, CustomConfig clamping & preview
+│   │   ├── memory.rs       # Safe non-destructive Memory Boost engine
+│   │   └── manager.rs      # Global backend state coordinator
+│   └── ui/
+│       ├── dashboard.rs    # Live /proc/stat monitoring, GPU cards & Memory Boost dialog
+│       ├── controls.rs     # Planet profile controls & before/after confirmation dialog
+│       ├── custom_setup.rs # Unified Custom Setup menu
+│       ├── settings.rs     # Theme picker & update checker
+│       ├── spotlight.rs    # GTK4-native cursor spotlight effect
+│       └── style.css       # @define-color liquid glass theme
+└── gatherer/               # Hardware telemetry crate (Mission Center / nvtop)
+```
+
+---
+
 ## 📜 Acknowledgments
 
-
-This project stands on the shoulders of giants. Special thanks to the open-source community and the following upstream project:
-
-
-* **[Mission Center](https://github.com/Slimbook-Team/mission-center):** The core hardware metrics parsing logic in our `gatherer` subsystem is adapted from Mission Center's process and usage gathering tools under the GPL license. 
+* **[Mission Center](https://github.com/Slimbook-Team/mission-center):** Hardware metrics gathering logic in `gatherer/` is adapted under the GPL license.

@@ -1,4 +1,5 @@
 pub mod controls;
+pub mod custom_setup;
 pub mod dashboard;
 pub mod settings;
 pub mod spotlight;

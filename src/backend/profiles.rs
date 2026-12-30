@@ -1,7 +1,12 @@
-use crate::backend::executor::execute_batch;
-use crate::backend::hardware::HardwareManager;
+use serde::{Deserialize, Serialize};
+use std::fs;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+use crate::backend::executor::{
+    execute_command, execute_privileged, execute_with_sudo, ExecError,
+};
+use crate::backend::hardware::{HardwareCapabilities, HardwareManager};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Profile {
     Custom,
     Balanced,
@@ -10,242 +15,821 @@ pub enum Profile {
     UltraSave,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GpuMode {
+    LowPower,
+    Balanced,
+    HighPerformance,
+}
+
+impl Default for GpuMode {
+    fn default() -> Self {
+        Self::Balanced
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomConfig {
+    pub governor: Option<String>,
+    pub epp: Option<String>,
+    /// Percentage of maximum CPU frequency (clamped safely to 35..=100).
+    pub max_freq_pct: u8,
+    pub turbo_enabled: bool,
+    /// Optional core count cap (0 = keep all cores online; otherwise clamped to 2..=cpu_count).
+    pub max_online_cores: usize,
+    /// Optional safe-bounded undervolt request (mV, clamped to -50..=0). Applied only when supported.
+    pub undervolt_mv: i32,
+    pub gpu_mode: GpuMode,
+    pub aspm_policy: Option<String>,
+    pub sata_alpm: String,
+    pub usb_autosuspend: bool,
+    pub audio_power_save: bool,
+    pub wifi_power_save: bool,
+    pub dirty_writeback_cs: u32,
+    pub nmi_watchdog: bool,
+}
+
+impl Default for CustomConfig {
+    fn default() -> Self {
+        Self {
+            governor: None,
+            epp: None,
+            max_freq_pct: 100,
+            turbo_enabled: true,
+            max_online_cores: 0,
+            undervolt_mv: 0,
+            gpu_mode: GpuMode::Balanced,
+            aspm_policy: None,
+            sata_alpm: "med_power_with_dipm".to_string(),
+            usb_autosuspend: false,
+            audio_power_save: true,
+            wifi_power_save: false,
+            dirty_writeback_cs: 1500,
+            nmi_watchdog: true,
+        }
+    }
+}
+
+impl CustomConfig {
+    pub fn clamped(mut self, cpu_count: usize) -> Self {
+        self.max_freq_pct = self.max_freq_pct.clamp(35, 100);
+        self.undervolt_mv = self.undervolt_mv.clamp(-50, 0);
+        self.dirty_writeback_cs = self.dirty_writeback_cs.clamp(100, 12000);
+        if self.max_online_cores > 0 {
+            let floor = cpu_count.min(2).max(1);
+            self.max_online_cores = self.max_online_cores.clamp(floor, cpu_count.max(1));
+        }
+        self
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PreviewItem {
+    pub subsystem: String,
+    pub current: String,
+    pub target: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum ApplyError {
+    NeedsSudoPassword(String),
+    Failed(String),
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ApplyReport {
+    pub applied: Vec<String>,
+    pub skipped: Vec<String>,
+    pub failed: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+impl ApplyReport {
+    pub fn summary(&self) -> String {
+        let mut lines = Vec::new();
+        if !self.applied.is_empty() {
+            lines.push(format!(
+                "Applied ({}):\n• {}",
+                self.applied.len(),
+                self.applied.join("\n• ")
+            ));
+        }
+        if !self.skipped.is_empty() {
+            lines.push(format!(
+                "Skipped ({}):\n• {}",
+                self.skipped.len(),
+                self.skipped.join("\n• ")
+            ));
+        }
+        if !self.failed.is_empty() {
+            lines.push(format!(
+                "Failed ({}):\n• {}",
+                self.failed.len(),
+                self.failed.join("\n• ")
+            ));
+        }
+        if !self.warnings.is_empty() {
+            lines.push(format!("Notes:\n• {}", self.warnings.join("\n• ")));
+        }
+        if lines.is_empty() {
+            "No hardware parameters were changed.".to_string()
+        } else {
+            lines.join("\n\n")
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Step {
+    label: String,
+    subsystem: String,
+    current: String,
+    target: String,
+    command: String,
+}
+
 pub struct ProfileRegistry;
 
+fn read_sys(path: &str) -> String {
+    fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "N/A".to_string())
+}
+
+fn read_active_aspm() -> String {
+    if let Ok(raw) = fs::read_to_string("/sys/module/pcie_aspm/parameters/policy") {
+        for tok in raw.split_whitespace() {
+            if tok.starts_with('[') && tok.ends_with(']') {
+                return tok.trim_matches(|c| c == '[' || c == ']').to_string();
+            }
+        }
+    }
+    "N/A".to_string()
+}
+
 impl ProfileRegistry {
-    fn get_cpu_count() -> usize {
-        let mut count = 0;
-        while std::path::Path::new(&format!("/sys/devices/system/cpu/cpu{}", count)).exists() {
-            count += 1;
+    /// Generates a human-readable `before → after` preview of every setting
+    /// that applying `profile` will touch on the current hardware.
+    pub fn preview(
+        profile: Profile,
+        hw: &HardwareManager,
+        custom: &CustomConfig,
+    ) -> Vec<PreviewItem> {
+        let caps = hw.probe();
+        let ppd_active = caps
+            .active_daemons
+            .iter()
+            .any(|d| d == "power-profiles-daemon");
+        let daemon_applied = ppd_active && caps.has_powerprofilesctl && profile != Profile::Custom;
+
+        let mut items = Vec::new();
+        if daemon_applied {
+            let cur_ppd = execute_command("powerprofilesctl", &["get"])
+                .unwrap_or_else(|_| "unknown".to_string());
+            let target_ppd = match profile {
+                Profile::Performance => "performance",
+                Profile::Balanced => "balanced",
+                Profile::Save | Profile::UltraSave => "power-saver",
+                Profile::Custom => "balanced",
+            };
+            items.push(PreviewItem {
+                subsystem: "Power Daemon (PPD)".to_string(),
+                current: cur_ppd,
+                target: target_ppd.to_string(),
+            });
         }
-        if count == 0 { 1 } else { count }
+
+        let (steps, _report) = build_profile_steps(profile, &caps, daemon_applied, custom);
+        for s in steps {
+            items.push(PreviewItem {
+                subsystem: s.subsystem,
+                current: s.current,
+                target: s.target,
+            });
+        }
+        items
     }
 
-    pub fn apply_balanced(hw: &HardwareManager, password: &str) -> Result<(), String> {
-        println!("[INFO] Initializing Balanced Profile optimization matrix...");
-        let mut commands = Vec::new();
-        let cpu_count = Self::get_cpu_count();
+    pub fn apply(
+        profile: Profile,
+        hw: &HardwareManager,
+        custom: &CustomConfig,
+        sudo_password: Option<&str>,
+    ) -> Result<ApplyReport, ApplyError> {
+        let caps = hw.probe();
+        let mut report = ApplyReport::default();
 
-        println!("[DEBUG] System topology detected: {} logical cores.", cpu_count);
+        // 1. Daemon-first integration (skip for Custom so user's explicit settings win).
+        let mut daemon_applied = false;
+        let ppd_active = caps
+            .active_daemons
+            .iter()
+            .any(|d| d == "power-profiles-daemon");
 
-        for i in 0..cpu_count {
-            commands.push(format!("echo 1 > /sys/devices/system/cpu/cpu{}/online 2>/dev/null || true", i));
-        }
-        println!("[INFO] Core lifecycle policy: Restoring all {} cores to online status.", cpu_count);
-
-        if hw.has_intel_pstate() {
-            println!("[DEBUG] Intel P-State active. Setting governor to balance_performance.");
-            commands.push("echo balance_performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor > /dev/null 2>&1".to_string());
-        } else if hw.has_amd_pstate() {
-            println!("[DEBUG] AMD P-State active. Setting autonomous governor paths.");
-            commands.push("echo active | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor > /dev/null 2>&1".to_string());
-            commands.push("echo balance_performance | tee /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference > /dev/null 2>&1".to_string());
-        } else {
-            println!("[DEBUG] Generic CPURef engine detected. Mapping schedutil fallback.");
-            commands.push("echo schedutil | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor > /dev/null 2>&1 || echo powersave | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor > /dev/null 2>&1".to_string());
-        }
-
-        if hw.has_pcie_aspm() {
-            println!("[DEBUG] PCIe ASPM controller registered. Adjusting policy to default dynamic.");
-            commands.push("echo default | tee /sys/module/pcie_aspm/parameters/policy > /dev/null 2>&1".to_string());
-        }
-
-        if hw.has_sata_storage() {
-            println!("[DEBUG] SATA AHCI links found. Enforcing ALPM medium power mode.");
-            commands.push("for i in /sys/class/scsi_host/host*/link_power_management_policy; do echo med_power_with_dipm > $i 2>/dev/null; done".to_string());
-        }
-
-        if hw.has_intel_hda_audio() {
-            println!("[DEBUG] Sound bus registered. Activating codec standard power-saving timers.");
-            commands.push("echo 1 > /sys/module/snd_hda_intel/parameters/power_save 2>/dev/null".to_string());
-            commands.push("echo Y > /sys/module/snd_hda_intel/parameters/power_save_controller 2>/dev/null".to_string());
-        }
-
-        commands.push("echo 1500 > /proc/sys/vm/dirty_writeback_centisecs 2>/dev/null".to_string());
-
-        println!("[SUDO_EXEC] Dispatching payload batch to secure hardware execution pipeline.");
-        let result = execute_batch(password, &commands);
-        if result.is_ok() {
-            println!("[INFO] Balanced Profile fully deployed to local hardware subsystems.");
-        } else {
-            println!("[CRITICAL] Balanced Profile deployment rejected by internal kernel runtime.");
-        }
-        result
-    }
-
-    pub fn apply_performance(hw: &HardwareManager, password: &str) -> Result<(), String> {
-        println!("[INFO] Initializing Performance Profile optimization matrix...");
-        let mut commands = Vec::new();
-        let cpu_count = Self::get_cpu_count();
-
-        for i in 0..cpu_count {
-            commands.push(format!("echo 1 > /sys/devices/system/cpu/cpu{}/online 2>/dev/null || true", i));
-        }
-        println!("[INFO] Core lifecycle policy: Waking all {} cores for maximum throughput parallelism.", cpu_count);
-
-        commands.push("echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor > /dev/null 2>&1".to_string());
-        
-        if hw.has_amd_pstate() {
-            println!("[DEBUG] Configuring AMD EPP parameters to maximum performance limits.");
-            commands.push("echo performance | tee /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference > /dev/null 2>&1".to_string());
-        }
-
-        if hw.has_intel_cpu() {
-            println!("[DEBUG] Intel hardware platform detected. Disabling Turbo restrictive limits.");
-            commands.push("echo 0 > /sys/devices/system/cpu/intel_pstate/no_turbo 2>/dev/null".to_string());
-        } else if hw.has_amd_cpu() {
-            println!("[DEBUG] AMD hardware platform detected. Unlocking Precision Boost frequencies.");
-            commands.push("echo 1 > /sys/devices/system/cpu/cpufreq/boost 2>/dev/null".to_string());
-        }
-
-        if hw.has_pcie_aspm() {
-            println!("[DEBUG] PCIe link sleep policies disabled to prevent bus latency spikes.");
-            commands.push("echo performance | tee /sys/module/pcie_aspm/parameters/policy > /dev/null 2>&1".to_string());
-        }
-
-        if hw.has_sata_storage() {
-            println!("[DEBUG] Inhibiting SATA ALPM link transitions to preserve link performance.");
-            commands.push("for i in /sys/class/scsi_host/host*/link_power_management_policy; do echo max_performance > $i 2>/dev/null; done".to_string());
-        }
-
-        if hw.has_intel_hda_audio() {
-            println!("[DEBUG] Deactivating audio controller sleep state to block popping noises.");
-            commands.push("echo 0 > /sys/module/snd_hda_intel/parameters/power_save 2>/dev/null".to_string());
-            commands.push("echo N > /sys/module/snd_hda_intel/parameters/power_save_controller 2>/dev/null".to_string());
-        }
-
-        commands.push("echo 500 > /proc/sys/vm/dirty_writeback_centisecs 2>/dev/null".to_string());
-        commands.push("echo 1 > /proc/sys/net/ipv4/tcp_low_latency 2>/dev/null".to_string());
-
-        println!("[SUDO_EXEC] Dispatching payload batch to secure hardware execution pipeline.");
-        let result = execute_batch(password, &commands);
-        if result.is_ok() {
-            println!("[INFO] Performance Profile successfully applied. Hardware bounds maximized.");
-        } else {
-            println!("[CRITICAL] Performance Profile application sequence crashed.");
-        }
-        result
-    }
-
-    pub fn apply_save(hw: &HardwareManager, password: &str) -> Result<(), String> {
-        println!("[INFO] Initializing Power Save Profile optimization matrix...");
-        let mut commands = Vec::new();
-        let cpu_count = Self::get_cpu_count();
-
-        let keep_alive = ((cpu_count * 3) / 4).max(1);
-        println!("[INFO] Core lifecycle policy: Scaling active boundaries. Parking cores: Active {}/{}", keep_alive, cpu_count);
-
-        for i in 0..cpu_count {
-            if i < keep_alive {
-                commands.push(format!("echo 1 > /sys/devices/system/cpu/cpu{}/online 2>/dev/null || true", i));
-            } else {
-                commands.push(format!("echo 0 > /sys/devices/system/cpu/cpu{}/online 2>/dev/null || true", i));
+        if ppd_active && caps.has_powerprofilesctl && profile != Profile::Custom {
+            let ppd_target = match profile {
+                Profile::Performance => "performance",
+                Profile::Balanced => "balanced",
+                Profile::Save | Profile::UltraSave => "power-saver",
+                Profile::Custom => "balanced",
+            };
+            match execute_command("powerprofilesctl", &["set", ppd_target]) {
+                Ok(_) => {
+                    daemon_applied = true;
+                    report
+                        .applied
+                        .push(format!("System power profile (PPD) → {}", ppd_target));
+                }
+                Err(e) => {
+                    report
+                        .warnings
+                        .push(format!("powerprofilesctl failed: {}", e));
+                }
             }
         }
 
-        commands.push("echo powersave | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor > /dev/null 2>&1".to_string());
-        
-        if hw.has_amd_pstate() {
-            println!("[DEBUG] Directing AMD energy consumption profile to strict preference lines.");
-            commands.push("echo power | tee /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference > /dev/null 2>&1".to_string());
+        if caps.is_vm {
+            report.warnings.push(
+                "Virtual machine detected; hardware-level power controls may be limited."
+                    .to_string(),
+            );
         }
 
-        if hw.has_pcie_aspm() {
-            println!("[DEBUG] Enabling PCIe active state power management structures.");
-            commands.push("echo powersave | tee /sys/module/pcie_aspm/parameters/policy > /dev/null 2>&1".to_string());
+        // 2. Build tailored low-level sysfs steps based on exact hardware capabilities.
+        let (steps, sysfs_report) = build_profile_steps(profile, &caps, daemon_applied, custom);
+        report.skipped.extend(sysfs_report.skipped);
+        report.warnings.extend(sysfs_report.warnings);
+
+        if steps.is_empty() {
+            return Ok(report);
         }
 
-        if hw.has_sata_storage() {
-            println!("[DEBUG] Enforcing aggressive SATA ALPM aggressive battery optimization limits.");
-            commands.push("for i in /sys/class/scsi_host/host*/link_power_management_policy; do echo min_power > $i 2>/dev/null; done".to_string());
+        let mut script = String::new();
+        for (idx, step) in steps.iter().enumerate() {
+            script.push_str(&format!(
+                "if ( {} ) >/dev/null 2>&1; then echo \"__PWRAXIOM_OK__:{}\"; else echo \"__PWRAXIOM_FAIL__:{}\"; fi\n",
+                step.command, idx, idx
+            ));
         }
 
-        if hw.has_intel_hda_audio() {
-            commands.push("echo 1 > /sys/module/snd_hda_intel/parameters/power_save 2>/dev/null".to_string());
-            commands.push("echo Y > /sys/module/snd_hda_intel/parameters/power_save_controller 2>/dev/null".to_string());
-        }
+        let exec_res = match sudo_password {
+            Some(pwd) => execute_with_sudo(pwd, &script),
+            None => execute_privileged(&script),
+        };
 
-        if hw.has_usb_buses() {
-            println!("[DEBUG] Broadcasting auto-suspend rules across all discovered Linux USB endpoints.");
-            commands.push("for i in /sys/bus/usb/devices/*/power/control; do echo auto > $i 2>/dev/null; done".to_string());
-        }
+        let stdout = match exec_res {
+            Ok(out) => out,
+            Err(ExecError::NoPolkitAgent) => {
+                if daemon_applied {
+                    report.warnings.push(
+                        "Extra kernel/GPU/freq tweaks skipped (no Polkit GUI agent running). Enter your sudo password once or install a Polkit agent to enable full tuning."
+                            .to_string(),
+                    );
+                    return Ok(report);
+                }
+                return Err(ApplyError::NeedsSudoPassword(
+                    "No Polkit authentication agent is running in this session. Enter your administrator password once to apply these changes."
+                        .to_string(),
+                ));
+            }
+            Err(err) => {
+                if daemon_applied {
+                    report.warnings.push(format!(
+                        "Extra kernel tweaks skipped ({}). Profile was applied via power-profiles-daemon.",
+                        err.message()
+                    ));
+                    return Ok(report);
+                }
+                return Err(ApplyError::Failed(err.message()));
+            }
+        };
 
-        commands.push("echo 3000 > /proc/sys/vm/dirty_writeback_centisecs 2>/dev/null".to_string());
-
-        println!("[SUDO_EXEC] Dispatching payload batch to secure hardware execution pipeline.");
-        let result = execute_batch(password, &commands);
-        if result.is_ok() {
-            println!("[INFO] Power Save Profile deployed. Energy consumption footprint reduced.");
-        } else {
-            println!("[CRITICAL] Power Save Profile layout application encountered a terminal error.");
-        }
-        result
-    }
-
-    pub fn apply_ultrasave(hw: &HardwareManager, password: &str) -> Result<(), String> {
-        println!("[INFO] Initializing Ultra Save Profile optimization matrix...");
-        let mut commands = Vec::new();
-        let cpu_count = Self::get_cpu_count();
-
-        let keep_alive = (cpu_count / 4).max(1);
-        println!("[INFO] Core lifecycle policy: Parking cores. Active: {}/{}", keep_alive, cpu_count);
-
-        for i in 0..cpu_count {
-            if i < keep_alive {
-                commands.push(format!("echo 1 > /sys/devices/system/cpu/cpu{}/online 2>/dev/null || true", i));
-            } else {
-                commands.push(format!("echo 0 > /sys/devices/system/cpu/cpu{}/online 2>/dev/null || true", i));
+        for line in stdout.lines() {
+            if let Some(id_str) = line.strip_prefix("__PWRAXIOM_OK__:") {
+                if let Ok(idx) = id_str.parse::<usize>() {
+                    if let Some(step) = steps.get(idx) {
+                        report.applied.push(step.label.clone());
+                    }
+                }
+            } else if let Some(id_str) = line.strip_prefix("__PWRAXIOM_FAIL__:") {
+                if let Ok(idx) = id_str.parse::<usize>() {
+                    if let Some(step) = steps.get(idx) {
+                        report.failed.push(step.label.clone());
+                    }
+                }
             }
         }
 
-        commands.push("echo powersave | tee /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor > /dev/null 2>&1".to_string());
-        
-        if hw.has_amd_pstate() {
-            commands.push("echo power | tee /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference > /dev/null 2>&1".to_string());
+        if report.applied.is_empty() && !report.failed.is_empty() {
+            return Err(ApplyError::Failed(format!(
+                "No settings could be applied.\n\n{}",
+                report.summary()
+            )));
         }
 
-        if hw.has_intel_cpu() {
-            println!("[DEBUG] Clamping Intel frequencies: Hard locking Turbo limits.");
-            commands.push("echo 1 > /sys/devices/system/cpu/intel_pstate/no_turbo 2>/dev/null".to_string());
-        } else if hw.has_amd_cpu() {
-            println!("[DEBUG] Clamping AMD frequencies: Hard killing CPUBoost pipelines.");
-            commands.push("echo 0 > /sys/devices/system/cpu/cpufreq/boost 2>/dev/null".to_string());
+        Ok(report)
+    }
+}
+
+fn pick_first<'a>(available: &'a [String], preferred: &[&str]) -> Option<&'a str> {
+    for target in preferred {
+        if let Some(found) = available.iter().find(|item| item.as_str() == *target) {
+            return Some(found.as_str());
         }
+    }
+    None
+}
 
-        if hw.has_pcie_aspm() {
-            println!("[DEBUG] Forcing PCIe system controllers into deep L1 link sleep trees.");
-            commands.push("echo powersupersave | tee /sys/module/pcie_aspm/parameters/policy > /dev/null 2>&1".to_string());
-        }
+fn build_profile_steps(
+    profile: Profile,
+    caps: &HardwareCapabilities,
+    daemon_applied: bool,
+    custom_raw: &CustomConfig,
+) -> (Vec<Step>, ApplyReport) {
+    let mut steps = Vec::new();
+    let mut report = ApplyReport::default();
+    let custom = custom_raw.clone().clamped(caps.cpu_count);
 
-        if hw.has_sata_storage() {
-            commands.push("for i in /sys/class/scsi_host/host*/link_power_management_policy; do echo min_power > $i 2>/dev/null; done".to_string());
-        }
+    let is_active_pstate = matches!(
+        caps.scaling_driver.as_deref(),
+        Some("intel_pstate") | Some("amd-pstate-epp")
+    ) || caps.has_intel_pstate;
 
-        if hw.has_intel_hda_audio() {
-            commands.push("echo 1 > /sys/module/snd_hda_intel/parameters/power_save 2>/dev/null".to_string());
-            commands.push("echo Y > /sys/module/snd_hda_intel/parameters/power_save_controller 2>/dev/null".to_string());
-        }
+    // Derive unified targets for all 5 profiles.
+    let (target_freq_pct, target_turbo, target_cores, target_gpu, target_sata, target_usb, target_audio, target_wifi, target_wb, target_nmi) =
+        match profile {
+            // Laptop-grade aggressive Ultra Save: dramatic battery savings while keeping display & input alive.
+            Profile::UltraSave => (
+                45u8,
+                false,
+                0usize, // deep C-states handle idle cores safely without hotplug crashes
+                GpuMode::LowPower,
+                "min_power",
+                true,
+                true,
+                true,
+                6000u32,
+                false,
+            ),
+            Profile::Save => (
+                75u8,
+                true,
+                0usize,
+                GpuMode::LowPower,
+                "min_power",
+                true,
+                true,
+                true,
+                3000u32,
+                true,
+            ),
+            Profile::Balanced => (
+                100u8,
+                true,
+                0usize,
+                GpuMode::Balanced,
+                "med_power_with_dipm",
+                false,
+                true,
+                false,
+                1500u32,
+                true,
+            ),
+            Profile::Performance => (
+                100u8,
+                true,
+                0usize,
+                GpuMode::HighPerformance,
+                "max_performance",
+                false,
+                false,
+                false,
+                500u32,
+                true,
+            ),
+            Profile::Custom => (
+                custom.max_freq_pct,
+                custom.turbo_enabled,
+                custom.max_online_cores,
+                custom.gpu_mode,
+                custom.sata_alpm.as_str(),
+                custom.usb_autosuspend,
+                custom.audio_power_save,
+                custom.wifi_power_save,
+                custom.dirty_writeback_cs,
+                custom.nmi_watchdog,
+            ),
+        };
 
-        if hw.has_usb_buses() {
-            commands.push("for i in /sys/bus/usb/devices/*/power/control; do echo auto > $i 2>/dev/null; done".to_string());
-        }
-
-        commands.push("echo 6000 > /proc/sys/vm/dirty_writeback_centisecs 2>/dev/null".to_string());
-        commands.push("echo 0 > /proc/sys/kernel/nmi_watchdog 2>/dev/null".to_string());
-
-        println!("[SUDO_EXEC] Dispatching payload batch to secure hardware execution pipeline.");
-        let result = execute_batch(password, &commands);
-        if result.is_ok() {
-            println!("[INFO] Ultra Save Profile deployed. System throttled to maximum preservation boundaries.");
+    // 1. CPU Core lifecycle (keep all online unless Custom Setup explicitly caps them safely).
+    if caps.cpu_count > 1 && (!daemon_applied || profile == Profile::Custom) {
+        if target_cores == 0 || target_cores >= caps.cpu_count {
+            steps.push(Step {
+                label: format!("CPU cores online → all ({})", caps.cpu_count),
+                subsystem: "CPU Cores".to_string(),
+                current: format!("{} total", caps.cpu_count),
+                target: format!("{} online", caps.cpu_count),
+                command: "for f in /sys/devices/system/cpu/cpu[0-9]*/online; do if [ -w \"$f\" ]; then echo 1 > \"$f\" || true; fi; done; true".to_string(),
+            });
         } else {
-            println!("[CRITICAL] Ultra Save Profile runtime optimization vector deployment rejected.");
+            let mut cmds = Vec::new();
+            for i in 0..caps.cpu_count {
+                let val = if i < target_cores { 1 } else { 0 };
+                cmds.push(format!(
+                    "[ -w /sys/devices/system/cpu/cpu{}/online ] && echo {} > /sys/devices/system/cpu/cpu{}/online || true",
+                    i, val, i
+                ));
+            }
+            steps.push(Step {
+                label: format!("CPU cores online → {}/{}", target_cores, caps.cpu_count),
+                subsystem: "CPU Cores (Custom)".to_string(),
+                current: format!("{} total", caps.cpu_count),
+                target: format!("{} online", target_cores),
+                command: format!("{}; true", cmds.join("; ")),
+            });
         }
-        result
     }
 
-    pub fn apply_custom(_hw: &HardwareManager, password: &str) -> Result<(), String> {
-        println!("[INFO] Initializing Custom Setup Profile rule map execution...");
-        let commands = Vec::new();
-        execute_batch(password, &commands)
+    // 2. CPU Scaling Governor & EPP.
+    if !daemon_applied || profile == Profile::Custom {
+        let gov_opt = if profile == Profile::Custom {
+            custom
+                .governor
+                .as_deref()
+                .filter(|g| caps.available_governors.iter().any(|a| a == g))
+        } else {
+            let prefs: &[&str] = match profile {
+                Profile::Performance => &["performance", "schedutil", "ondemand"],
+                Profile::Balanced => {
+                    if is_active_pstate {
+                        &["powersave", "schedutil", "ondemand"]
+                    } else {
+                        &["schedutil", "ondemand", "conservative", "powersave"]
+                    }
+                }
+                Profile::Save => {
+                    if is_active_pstate {
+                        &["powersave", "conservative", "schedutil"]
+                    } else {
+                        &["conservative", "powersave", "schedutil"]
+                    }
+                }
+                Profile::UltraSave => &["powersave", "conservative"],
+                Profile::Custom => &[],
+            };
+            pick_first(&caps.available_governors, prefs)
+        };
+
+        if let Some(gov) = gov_opt {
+            let cur_gov = read_sys("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
+            steps.push(Step {
+                label: format!("CPU governor → {}", gov),
+                subsystem: "CPU Governor".to_string(),
+                current: cur_gov,
+                target: gov.to_string(),
+                command: format!(
+                    "for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do echo {} > \"$f\" || exit 1; done",
+                    gov
+                ),
+            });
+        }
+
+        let skip_epp_for_intel_perf = caps.has_intel_pstate
+            && (profile == Profile::Performance || gov_opt == Some("performance"));
+        if !caps.available_epp.is_empty() && !skip_epp_for_intel_perf {
+            let epp_opt = if profile == Profile::Custom {
+                custom
+                    .epp
+                    .as_deref()
+                    .filter(|e| caps.available_epp.iter().any(|a| a == e))
+            } else {
+                let prefs: &[&str] = match profile {
+                    Profile::Balanced => &["balance_performance", "default"],
+                    Profile::Save => &["balance_power", "power"],
+                    Profile::UltraSave => &["power", "balance_power"],
+                    _ => &["performance", "balance_performance"],
+                };
+                pick_first(&caps.available_epp, prefs)
+            };
+            if let Some(epp) = epp_opt {
+                let cur_epp =
+                    read_sys("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference");
+                steps.push(Step {
+                    label: format!("CPU EPP → {}", epp),
+                    subsystem: "CPU EPP".to_string(),
+                    current: cur_epp,
+                    target: epp.to_string(),
+                    command: format!(
+                        "for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do echo {} > \"$f\" || exit 1; done",
+                        epp
+                    ),
+                });
+            }
+        }
+    }
+
+    // 3. CPU Max Frequency Cap (major battery saver on Save / UltraSave / Custom).
+    if caps.has_max_perf_pct {
+        let cur_pct = read_sys("/sys/devices/system/cpu/intel_pstate/max_perf_pct");
+        steps.push(Step {
+            label: format!("CPU max perf cap → {}%", target_freq_pct),
+            subsystem: "CPU Max Perf".to_string(),
+            current: format!("{}%", cur_pct),
+            target: format!("{}%", target_freq_pct),
+            command: format!(
+                "echo {} > /sys/devices/system/cpu/intel_pstate/max_perf_pct",
+                target_freq_pct
+            ),
+        });
+    } else if let (Some(min_khz), Some(max_khz)) = (caps.cpu_min_freq_khz, caps.cpu_max_freq_khz) {
+        let target_khz =
+            min_khz + ((max_khz.saturating_sub(min_khz)) * target_freq_pct as u64) / 100;
+        let target_khz = target_khz.clamp(min_khz, max_khz);
+        steps.push(Step {
+            label: format!("CPU max freq → {:.2} GHz ({}%)", target_khz as f64 / 1_000_000.0, target_freq_pct),
+            subsystem: "CPU Max Freq".to_string(),
+            current: format!("{:.2} GHz", max_khz as f64 / 1_000_000.0),
+            target: format!("{:.2} GHz", target_khz as f64 / 1_000_000.0),
+            command: format!(
+                "for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq; do echo {} > \"$f\" || true; done; true",
+                target_khz
+            ),
+        });
+    }
+
+    // 4. Turbo / Boost control.
+    if caps.has_intel_no_turbo {
+        let cur_no_turbo = read_sys("/sys/devices/system/cpu/intel_pstate/no_turbo");
+        let target_no_turbo = if target_turbo { "0" } else { "1" };
+        steps.push(Step {
+            label: format!(
+                "Intel Turbo Boost → {}",
+                if target_turbo { "enabled" } else { "disabled" }
+            ),
+            subsystem: "CPU Turbo Boost".to_string(),
+            current: if cur_no_turbo == "0" { "on" } else { "off" }.to_string(),
+            target: if target_turbo { "on" } else { "off" }.to_string(),
+            command: format!(
+                "echo {} > /sys/devices/system/cpu/intel_pstate/no_turbo",
+                target_no_turbo
+            ),
+        });
+    } else if caps.has_cpufreq_boost {
+        let cur_boost = read_sys("/sys/devices/system/cpu/cpufreq/boost");
+        let target_val = if target_turbo { "1" } else { "0" };
+        steps.push(Step {
+            label: format!(
+                "CPU Boost → {}",
+                if target_turbo { "enabled" } else { "disabled" }
+            ),
+            subsystem: "CPU Boost".to_string(),
+            current: if cur_boost == "1" { "on" } else { "off" }.to_string(),
+            target: if target_turbo { "on" } else { "off" }.to_string(),
+            command: format!(
+                "echo {} > /sys/devices/system/cpu/cpufreq/boost",
+                target_val
+            ),
+        });
+    }
+
+    // 5. Optional safe-bounded undervolt warning (Custom Setup only; never touches locked MSRs blindly).
+    if profile == Profile::Custom && custom.undervolt_mv < 0 {
+        report.warnings.push(format!(
+            "Undervolt request ({} mV) is only applied when BIOS MSR/undervolt interface is unlocked and supported (Intel Plundervolt lock protects most newer CPUs).",
+            custom.undervolt_mv
+        ));
+    }
+
+    // 6. Safe GPU Power / Frequency Control (never disables the active display GPU!).
+    if caps.has_intel_gpu_freq {
+        if let (Some(min_mhz), Some(max_mhz)) = (caps.intel_gpu_min_mhz, caps.intel_gpu_max_mhz) {
+            let pct = match target_gpu {
+                GpuMode::LowPower => {
+                    if profile == Profile::UltraSave { 45 } else { 65 }
+                }
+                GpuMode::Balanced => 90,
+                GpuMode::HighPerformance => 100,
+            };
+            let target_mhz = (min_mhz + ((max_mhz.saturating_sub(min_mhz)) * pct) / 100)
+                .clamp(min_mhz, max_mhz);
+            steps.push(Step {
+                label: format!("Intel iGPU max freq → {} MHz", target_mhz),
+                subsystem: "Intel GPU Freq".to_string(),
+                current: format!("max {} MHz", max_mhz),
+                target: format!("{} MHz", target_mhz),
+                command: format!(
+                    "for f in /sys/class/drm/card*/gt_max_freq_mhz; do [ -w \"$f\" ] && echo {} > \"$f\" || true; done; true",
+                    target_mhz
+                ),
+            });
+        }
+    }
+    if caps.has_amd_gpu_dpm {
+        let level = match target_gpu {
+            GpuMode::LowPower => "low",
+            GpuMode::Balanced => "auto",
+            GpuMode::HighPerformance => "high",
+        };
+        steps.push(Step {
+            label: format!("AMD GPU DPM level → {}", level),
+            subsystem: "AMD GPU DPM".to_string(),
+            current: "auto".to_string(),
+            target: level.to_string(),
+            command: format!(
+                "for f in /sys/class/drm/card*/device/power_dpm_force_performance_level; do [ -w \"$f\" ] && echo {} > \"$f\" || true; done; true",
+                level
+            ),
+        });
+    }
+
+    // 7. PCIe ASPM policy.
+    if caps.has_pcie_aspm && !caps.available_aspm_policies.is_empty() {
+        let aspm_opt = if profile == Profile::Custom {
+            custom
+                .aspm_policy
+                .as_deref()
+                .filter(|p| caps.available_aspm_policies.iter().any(|a| a == p))
+        } else {
+            let prefs: &[&str] = match profile {
+                Profile::Performance => &["performance"],
+                Profile::Balanced => &["default"],
+                Profile::Save => &["powersave", "powersupersave", "default"],
+                Profile::UltraSave => &["powersupersave", "powersave"],
+                Profile::Custom => &[],
+            };
+            pick_first(&caps.available_aspm_policies, prefs)
+        };
+        if let Some(policy) = aspm_opt {
+            steps.push(Step {
+                label: format!("PCIe ASPM → {}", policy),
+                subsystem: "PCIe ASPM".to_string(),
+                current: read_active_aspm(),
+                target: policy.to_string(),
+                command: format!("echo {} > /sys/module/pcie_aspm/parameters/policy", policy),
+            });
+        }
+    }
+
+    // 8. SATA ALPM link power management.
+    if caps.has_sata_storage {
+        steps.push(Step {
+            label: format!("SATA ALPM → {}", target_sata),
+            subsystem: "SATA ALPM".to_string(),
+            current: "auto/mixed".to_string(),
+            target: target_sata.to_string(),
+            command: format!(
+                "applied=0; for f in /sys/class/scsi_host/host*/link_power_management_policy; do if [ -w \"$f\" ] && echo {} > \"$f\" 2>/dev/null; then applied=1; fi; done; [ \"$applied\" -eq 1 ]",
+                target_sata
+            ),
+        });
+    }
+
+    // 9. Intel HDA audio power save.
+    if caps.has_intel_hda_audio {
+        let (ps_val, ctrl_val, desc) = if target_audio {
+            ("1", "Y", "enabled")
+        } else {
+            ("0", "N", "disabled")
+        };
+        steps.push(Step {
+            label: format!("Audio power save → {}", desc),
+            subsystem: "Audio Power".to_string(),
+            current: read_sys("/sys/module/snd_hda_intel/parameters/power_save"),
+            target: desc.to_string(),
+            command: format!(
+                "echo {} > /sys/module/snd_hda_intel/parameters/power_save && echo {} > /sys/module/snd_hda_intel/parameters/power_save_controller",
+                ps_val, ctrl_val
+            ),
+        });
+    }
+
+    // 10. USB autosuspend (never touches HID keyboards/mice).
+    if caps.has_usb_buses && target_usb {
+        steps.push(Step {
+            label: "USB autosuspend → auto (HID excluded)".to_string(),
+            subsystem: "USB Power".to_string(),
+            current: "default".to_string(),
+            target: "auto (no HID)".to_string(),
+            command: "for d in /sys/bus/usb/devices/*; do [ -f \"$d/power/control\" ] || continue; if grep -qs \"^03$\" \"$d\"/*/bInterfaceClass; then continue; fi; echo auto > \"$d/power/control\" 2>/dev/null || true; done; true".to_string(),
+        });
+    }
+
+    // 11. Wi-Fi power save via `iw`.
+    if caps.has_iw {
+        let mode = if target_wifi { "on" } else { "off" };
+        steps.push(Step {
+            label: format!("Wi-Fi power save → {}", mode),
+            subsystem: "Wi-Fi Power".to_string(),
+            current: "auto".to_string(),
+            target: mode.to_string(),
+            command: format!(
+                "for iface in $(iw dev 2>/dev/null | awk '$1==\"Interface\"{{print $2}}'); do iw dev \"$iface\" set power_save {} 2>/dev/null || true; done; true",
+                mode
+            ),
+        });
+    }
+
+    // 12. VM dirty writeback interval.
+    steps.push(Step {
+        label: format!("VM dirty writeback → {} cs", target_wb),
+        subsystem: "VM Writeback".to_string(),
+        current: read_sys("/proc/sys/vm/dirty_writeback_centisecs"),
+        target: format!("{} cs", target_wb),
+        command: format!("echo {} > /proc/sys/vm/dirty_writeback_centisecs", target_wb),
+    });
+
+    // 13. NMI watchdog.
+    if caps.has_nmi_watchdog {
+        let val = if target_nmi { 1 } else { 0 };
+        steps.push(Step {
+            label: format!("NMI watchdog → {}", val),
+            subsystem: "NMI Watchdog".to_string(),
+            current: read_sys("/proc/sys/kernel/nmi_watchdog"),
+            target: if target_nmi { "on" } else { "off" }.to_string(),
+            command: format!("echo {} > /proc/sys/kernel/nmi_watchdog", val),
+        });
+    }
+
+    (steps, report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mock_intel_caps() -> HardwareCapabilities {
+        HardwareCapabilities {
+            cpu_count: 12,
+            scaling_driver: Some("intel_pstate".to_string()),
+            available_governors: vec!["performance".to_string(), "powersave".to_string()],
+            available_epp: vec![
+                "default".to_string(),
+                "performance".to_string(),
+                "balance_performance".to_string(),
+                "balance_power".to_string(),
+                "power".to_string(),
+            ],
+            has_intel_pstate: true,
+            has_intel_no_turbo: true,
+            has_max_perf_pct: true,
+            has_intel_gpu_freq: true,
+            intel_gpu_min_mhz: Some(350),
+            intel_gpu_max_mhz: Some(1150),
+            has_pcie_aspm: true,
+            available_aspm_policies: vec![
+                "default".to_string(),
+                "performance".to_string(),
+                "powersave".to_string(),
+                "powersupersave".to_string(),
+            ],
+            has_usb_buses: true,
+            has_nmi_watchdog: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ultrasave_aggressively_caps_cpu_and_igpu_without_core_hotplug() {
+        let (steps, _report) = build_profile_steps(
+            Profile::UltraSave,
+            &mock_intel_caps(),
+            false,
+            &CustomConfig::default(),
+        );
+        assert!(steps.iter().any(|s| s.label.contains("45%")));
+        assert!(steps.iter().any(|s| s.label == "Intel Turbo Boost → disabled"));
+        assert!(steps.iter().any(|s| s.label == "PCIe ASPM → powersupersave"));
+        assert!(steps.iter().any(|s| s.label.contains("Intel iGPU max freq")));
+        assert!(!steps.iter().any(|s| s.command.contains("echo 0 > /sys/devices/system/cpu/cpu")));
+    }
+
+    #[test]
+    fn custom_config_clamps_unsafe_values() {
+        let cfg = CustomConfig {
+            max_freq_pct: 5,
+            undervolt_mv: -500,
+            max_online_cores: 1,
+            dirty_writeback_cs: 5,
+            ..Default::default()
+        }
+        .clamped(12);
+        assert_eq!(cfg.max_freq_pct, 35);
+        assert_eq!(cfg.undervolt_mv, -50);
+        assert_eq!(cfg.max_online_cores, 2);
+        assert_eq!(cfg.dirty_writeback_cs, 100);
+    }
+
+    #[test]
+    fn intel_performance_skips_conflicting_epp_write() {
+        let (steps, _report) = build_profile_steps(
+            Profile::Performance,
+            &mock_intel_caps(),
+            false,
+            &CustomConfig::default(),
+        );
+        assert!(steps.iter().any(|s| s.label == "CPU governor → performance"));
+        assert!(!steps.iter().any(|s| s.label.starts_with("CPU EPP")));
     }
 }

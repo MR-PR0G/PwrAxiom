@@ -1,20 +1,19 @@
 use gtk4::prelude::*;
-use gtk4::{Application, CssProvider, gdk};
+use gtk4::{Application, CssProvider, PolicyType, ScrolledWindow, gdk};
+use std::cell::RefCell;
 use std::process::ExitCode;
 use std::rc::Rc;
-use std::cell::RefCell;
 
-pub mod ui; 
 pub mod backend;
+pub mod config;
+pub mod ui;
 
 fn main() -> ExitCode {
-    if std::env::var("GSK_RENDERER").is_err() {
-        std::env::set_var("GSK_RENDERER", "gl");
-    }
-
-    println!("Probing hardware sensors (Bypassing DRM locks)...");
-    let receiver = Rc::new(RefCell::new(Some(ui::dashboard::init_and_start_hardware_polling())));
-    println!("Hardware probe successful! Starting GUI...");
+    println!("Probing hardware sensors...");
+    let receiver = Rc::new(RefCell::new(Some(
+        ui::dashboard::init_and_start_hardware_polling(),
+    )));
+    println!("Hardware probe initialized. Starting GUI...");
 
     let app = Application::builder()
         .application_id("com.pwraxiom.monitor")
@@ -23,13 +22,13 @@ fn main() -> ExitCode {
     app.connect_startup(|_| {
         let provider = CssProvider::new();
         provider.load_from_data(include_str!("ui/style.css"));
-        gtk4::style_context_add_provider_for_display(
-            &gdk::Display::default().expect("Could not connect to a display."),
-            &provider,
-            gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-        
-        ui::dashboard::load_saved_theme();
+        if let Some(display) = gdk::Display::default() {
+            gtk4::style_context_add_provider_for_display(
+                &display,
+                &provider,
+                gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
+            );
+        }
     });
 
     app.connect_activate(move |app| {
@@ -37,17 +36,18 @@ fn main() -> ExitCode {
             .application(app)
             .title("Power Axiom")
             .default_width(1050)
-            .default_height(750)
+            .default_height(780)
             .build();
 
-        let overlay = gtk4::Overlay::new();
-        
         let rx = receiver.borrow_mut().take().expect("App activated twice?");
-        
-        let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
+
+        let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
         root_box.set_halign(gtk4::Align::Center);
         root_box.set_valign(gtk4::Align::Start);
-        root_box.set_margin_top(40);
+        root_box.set_margin_top(28);
+        root_box.set_margin_bottom(28);
+        root_box.set_margin_start(20);
+        root_box.set_margin_end(20);
 
         let dashboard_widget = ui::dashboard::create(rx);
         root_box.append(&dashboard_widget);
@@ -55,8 +55,16 @@ fn main() -> ExitCode {
         let controls_widget = ui::controls::create();
         root_box.append(&controls_widget);
 
-        overlay.add_overlay(&root_box);
-        window.set_child(Some(&overlay));
+        let scrolled = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::Automatic)
+            .vscrollbar_policy(PolicyType::Automatic)
+            .hexpand(true)
+            .vexpand(true)
+            .child(&root_box)
+            .build();
+
+        window.set_child(Some(&scrolled));
+        ui::dashboard::load_saved_theme();
         window.present();
     });
 

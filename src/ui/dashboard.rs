@@ -16,7 +16,6 @@ use gatherer::platform::{
     GpuDynamicInfoExt, GpuInfo, GpuInfoExt, GpuStaticInfoExt, Processes, ProcessesExt,
 };
 
-use crate::backend::{BackendManager, Profile};
 use crate::ui::settings;
 
 #[derive(Debug, Default, Clone)]
@@ -55,8 +54,8 @@ struct VisualState {
 }
 
 struct HardwareSupplement {
-    cpu_rapl: Option<PathBuf>,
-    sys_rapl: Option<PathBuf>,
+    cpu_rapl: Option<(PathBuf, Option<u64>)>,
+    sys_rapl: Option<(PathBuf, Option<u64>)>,
     hwmon_cpu: Option<PathBuf>,
     bat_path: Option<PathBuf>,
     last_cpu_energy: u64,
@@ -76,14 +75,20 @@ impl HardwareSupplement {
                 let p = entry.path();
                 if let Ok(name) = std::fs::read_to_string(p.join("name")) {
                     let name_lower = name.trim().to_lowercase();
-                    if name_lower.contains("package") || name_lower.contains("rapl:0") {
-                        if p.join("energy_uj").exists() {
-                            cpu_rapl = Some(p.join("energy_uj"));
-                        }
-                    } else if name_lower.contains("psys") || name_lower.contains("platform") {
-                        if p.join("energy_uj").exists() {
-                            sys_rapl = Some(p.join("energy_uj"));
-                        }
+                    let energy_path = p.join("energy_uj");
+                    if !energy_path.exists() {
+                        continue;
+                    }
+                    let max_range = std::fs::read_to_string(p.join("max_energy_range_uj"))
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u64>().ok());
+
+                    if name_lower.starts_with("package") && cpu_rapl.is_none() {
+                        cpu_rapl = Some((energy_path, max_range));
+                    } else if (name_lower.contains("psys") || name_lower.contains("platform"))
+                        && sys_rapl.is_none()
+                    {
+                        sys_rapl = Some((energy_path, max_range));
                     }
                 }
             }
@@ -137,13 +142,27 @@ impl HardwareSupplement {
         }
     }
 
-    fn read_energy_delta(path: &Option<PathBuf>, last_energy: &mut u64, elapsed: f64) -> f64 {
-        if let Some(p) = path {
+    fn read_energy_delta(
+        entry: &Option<(PathBuf, Option<u64>)>,
+        last_energy: &mut u64,
+        elapsed: f64,
+    ) -> f64 {
+        if let Some((p, max_range)) = entry {
             if let Ok(val) = std::fs::read_to_string(p) {
                 if let Ok(energy) = val.trim().parse::<u64>() {
                     let mut pwr = 0.0;
-                    if elapsed > 0.05 && *last_energy > 0 && energy >= *last_energy {
-                        pwr = ((energy - *last_energy) as f64 / 1_000_000.0) / elapsed;
+                    if elapsed > 0.05 && *last_energy > 0 {
+                        let delta = if energy >= *last_energy {
+                            energy - *last_energy
+                        } else if let Some(max_u) = max_range {
+                            // Handle RAPL counter wrap-around safely.
+                            max_u.saturating_sub(*last_energy).saturating_add(energy)
+                        } else {
+                            0
+                        };
+                        if delta > 0 {
+                            pwr = (delta as f64 / 1_000_000.0) / elapsed;
+                        }
                     }
                     *last_energy = energy;
                     if pwr > 0.1 && pwr < 500.0 {
@@ -213,6 +232,94 @@ impl HardwareSupplement {
     }
 }
 
+#[derive(Default, Clone, Copy)]
+struct CpuTimes {
+    total: u64,
+    idle: u64,
+}
+
+impl CpuTimes {
+    fn from_line(line: &str) -> Option<Self> {
+        let mut parts = line.split_whitespace();
+        let _label = parts.next()?;
+        let user: u64 = parts.next()?.parse().ok()?;
+        let nice: u64 = parts.next()?.parse().ok()?;
+        let system: u64 = parts.next()?.parse().ok()?;
+        let idle: u64 = parts.next()?.parse().ok()?;
+        let iowait: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let irq: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let softirq: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let steal: u64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let total = user + nice + system + idle + iowait + irq + softirq + steal;
+        Some(Self {
+            total,
+            idle: idle + iowait,
+        })
+    }
+
+    fn usage_since(self, prev: Self) -> f64 {
+        let dt = self.total.saturating_sub(prev.total);
+        if dt == 0 {
+            return 0.0;
+        }
+        let di = self.idle.saturating_sub(prev.idle);
+        let busy = dt.saturating_sub(di);
+        ((busy as f64 / dt as f64) * 100.0).clamp(0.0, 100.0)
+    }
+}
+
+/// Computes exact, instantaneous total and per-core CPU utilization directly
+/// from `/proc/stat`, aligned by core index (`cpu0`, `cpu1`, ...).
+struct ProcStatTracker {
+    prev_total: Option<CpuTimes>,
+    prev_cores: Vec<Option<CpuTimes>>,
+}
+
+impl ProcStatTracker {
+    fn new() -> Self {
+        Self {
+            prev_total: None,
+            prev_cores: Vec::new(),
+        }
+    }
+
+    fn sample(&mut self, num_cores: usize) -> (f64, Vec<f64>) {
+        if self.prev_cores.len() < num_cores {
+            self.prev_cores.resize(num_cores, None);
+        }
+        let mut total_usage = 0.0;
+        let mut cores_usage = vec![0.0; num_cores];
+
+        if let Ok(content) = std::fs::read_to_string("/proc/stat") {
+            for line in content.lines() {
+                if line.starts_with("cpu ") {
+                    if let Some(curr) = CpuTimes::from_line(line) {
+                        if let Some(prev) = self.prev_total {
+                            total_usage = curr.usage_since(prev);
+                        }
+                        self.prev_total = Some(curr);
+                    }
+                } else if let Some(rest) = line.strip_prefix("cpu") {
+                    if let Some((idx_str, _)) = rest.split_once(' ') {
+                        if let Ok(idx) = idx_str.parse::<usize>() {
+                            if idx < num_cores {
+                                if let Some(curr) = CpuTimes::from_line(line) {
+                                    if let Some(prev) = self.prev_cores[idx] {
+                                        cores_usage[idx] = curr.usage_since(prev);
+                                    }
+                                    self.prev_cores[idx] = Some(curr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        (total_usage, cores_usage)
+    }
+}
+
 fn shorten_gpu_name(name: &str) -> String {
     let lower = name.to_lowercase();
     if lower.contains("cavelake") || lower.contains("coffeelake") || lower.contains("uhd 630") {
@@ -243,26 +350,8 @@ pub fn init_and_start_hardware_polling() -> mpsc::Receiver<SystemSnapshot> {
             gpu.refresh_static_info_cache();
         }));
 
-        let mut last_profile_state = Profile::Balanced;
-
+        let mut proc_stat = ProcStatTracker::new();
         loop {
-            let current_active_profile = if let Ok(manager) = BackendManager::global().lock() {
-                manager.current_profile()
-            } else {
-                Profile::Balanced
-            };
-
-            if current_active_profile != last_profile_state {
-                last_profile_state = current_active_profile;
-                thread::sleep(Duration::from_millis(1500));
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    processes = Processes::new();
-                    cpu = CpuInfo::new();
-                    cpu.refresh_static_info_cache();
-                }));
-                continue;
-            }
-
             let pool_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 processes.refresh_cache();
                 cpu.refresh_dynamic_info_cache(&processes);
@@ -302,7 +391,6 @@ pub fn init_and_start_hardware_polling() -> mpsc::Receiver<SystemSnapshot> {
                 let c_dyn = cpu.dynamic_info();
 
                 snap.cpu_name = c_stat.name().to_string();
-                snap.cpu_usage = c_dyn.overall_utilization_percent() as f64;
                 snap.cpu_temp = c_dyn.temperature().map(|t| t as f64);
 
                 let (cpu_pwr, sys_pwr_sensor) = hw_sup.poll_power();
@@ -321,15 +409,19 @@ pub fn init_and_start_hardware_polling() -> mpsc::Receiver<SystemSnapshot> {
                     .map(|n| n + 1)
                     .unwrap_or_else(|| c_stat.logical_cpu_count() as usize);
 
-                snap.cores_usage = c_dyn
-                    .per_logical_cpu_utilization_percent()
-                    .map(|u| *u as f64)
-                    .collect();
+                let (exact_cpu_usage, exact_cores_usage) = proc_stat.sample(num_cores);
+                snap.cpu_usage = exact_cpu_usage;
+                snap.cores_usage = exact_cores_usage;
                 snap.cores_freq = hw_sup.read_core_freqs(num_cores);
 
-                let total_freq: f64 = snap.cores_freq.iter().sum();
-                snap.cpu_freq_ghz = if !snap.cores_freq.is_empty() {
-                    total_freq / snap.cores_freq.len() as f64
+                let online_freqs: Vec<f64> = snap
+                    .cores_freq
+                    .iter()
+                    .copied()
+                    .filter(|&f| f > 0.0)
+                    .collect();
+                snap.cpu_freq_ghz = if !online_freqs.is_empty() {
+                    online_freqs.iter().sum::<f64>() / online_freqs.len() as f64
                 } else {
                     0.0
                 };
@@ -361,8 +453,6 @@ pub fn init_and_start_hardware_polling() -> mpsc::Receiver<SystemSnapshot> {
                         };
 
                         if g_snap.is_integrated {
-                            g_snap.vram_total_gb = snap.mem_total_gb * 0.5;
-                            g_snap.vram_used_gb = (g_snap.util / 100.0) * snap.mem_used_gb * 0.15;
                             if g_snap.temp_c == 0.0 {
                                 g_snap.temp_c = snap.cpu_temp.unwrap_or(0.0);
                             }
@@ -409,70 +499,15 @@ pub fn init_and_start_hardware_polling() -> mpsc::Receiver<SystemSnapshot> {
                 }
             }
 
-            thread::sleep(Duration::from_millis(1000));
+            thread::sleep(Duration::from_millis(500));
         }
     });
 
     rx
 }
 
-fn get_theme_config_path() -> PathBuf {
-    let mut path = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    path.push(".pwraxiom_theme");
-    path
-}
-
-fn save_theme_to_disk(color: &str) {
-    let path = get_theme_config_path();
-    let _ = std::fs::write(path, color);
-}
-
-fn load_theme_from_disk() -> String {
-    let path = get_theme_config_path();
-    std::fs::read_to_string(path)
-        .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "#00e5ff".to_string())
-}
-
-fn hex_to_class_name(color: &str) -> &'static str {
-    match color.to_lowercase().as_str() {
-        "#3b82f6" => "theme-blue",
-        "#10b981" => "theme-green",
-        "#f59e0b" => "theme-orange",
-        "#8b5cf6" => "theme-purple",
-        "#ef4444" => "theme-red",
-        "#ec4899" => "theme-pink",
-        _ => "theme-cyan",
-    }
-}
-
-fn apply_theme(base_color: &str) {
-    let target_class = hex_to_class_name(base_color);
-
-    for window in gtk4::Window::list_toplevels() {
-        let class_list = vec![
-            "theme-cyan",
-            "theme-blue",
-            "theme-green",
-            "theme-orange",
-            "theme-purple",
-            "theme-red",
-            "theme-pink",
-        ];
-
-        for cls in class_list {
-            window.remove_css_class(cls);
-        }
-
-        window.add_css_class(target_class);
-    }
-
-    save_theme_to_disk(base_color);
-}
-
 pub fn load_saved_theme() {
-    let saved_color = load_theme_from_disk();
-    apply_theme(&saved_color);
+    settings::load_saved_theme();
 }
 
 struct CoreViews {
@@ -504,6 +539,149 @@ struct DashboardWidgets {
     gpu_views: RefCell<Vec<GpuViews>>,
     gpu_container: GtkBox,
     flow_box: FlowBox,
+}
+
+fn open_memory_boost_dialog(parent_win: Option<&Window>) {
+    let stats = crate::backend::memory::MemoryStats::read();
+
+    let dialog = Window::builder()
+        .title("Memory Optimizer")
+        .modal(true)
+        .default_width(460)
+        .default_height(340)
+        .resizable(false)
+        .build();
+    dialog.add_css_class("auth-win");
+    if let Some(parent) = parent_win {
+        dialog.set_transient_for(Some(parent));
+    }
+
+    let vbox = GtkBox::new(Orientation::Vertical, 12);
+    vbox.set_margin_top(24);
+    vbox.set_margin_bottom(24);
+    vbox.set_margin_start(24);
+    vbox.set_margin_end(24);
+
+    let title = Label::builder()
+        .label("Memory Boost")
+        .css_classes(["auth-title"])
+        .halign(Align::Center)
+        .build();
+    let desc = Label::builder()
+        .label("Flushes disk buffers and reclaims Linux page/slab cache safely without closing any running applications.")
+        .css_classes(["auth-desc"])
+        .wrap(true)
+        .justify(gtk4::Justification::Center)
+        .build();
+
+    let card = GtkBox::new(Orientation::Vertical, 6);
+    card.add_css_class("preview-card");
+    for (k, v) in [
+        ("Total RAM", format!("{:.0} MB", stats.total_mb)),
+        ("Active Used", format!("{:.0} MB", stats.used_mb())),
+        ("Available", format!("{:.0} MB", stats.available_mb)),
+        (
+            "Reclaimable Cache",
+            format!("{:.0} MB", stats.estimated_reclaimable_mb()),
+        ),
+        (
+            "Swap Used",
+            format!(
+                "{:.0} / {:.0} MB",
+                (stats.swap_total_mb - stats.swap_free_mb).max(0.0),
+                stats.swap_total_mb
+            ),
+        ),
+    ] {
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        row.append(
+            &Label::builder()
+                .label(k)
+                .css_classes(["preview-key"])
+                .halign(Align::Start)
+                .hexpand(true)
+                .build(),
+        );
+        row.append(
+            &Label::builder()
+                .label(&v)
+                .css_classes(["preview-val"])
+                .halign(Align::End)
+                .build(),
+        );
+        card.append(&row);
+    }
+
+    let pwd_entry = gtk4::PasswordEntry::builder()
+        .placeholder_text("Optional: one-time sudo password (if no Polkit agent)")
+        .css_classes(["auth-entry"])
+        .hexpand(true)
+        .build();
+    pwd_entry.set_alignment(0.5);
+
+    let btn_row = GtkBox::new(Orientation::Horizontal, 12);
+    btn_row.set_halign(Align::Center);
+    let cancel_btn = Button::with_label("Close");
+    cancel_btn.add_css_class("git-btn");
+    let run_btn = Button::with_label("Clean Cache Safely");
+    run_btn.add_css_class("boost-btn-style");
+
+    cancel_btn.connect_clicked(clone!(@weak dialog => move |_| dialog.close()));
+
+    let parent_weak = parent_win.map(|w| w.downgrade());
+    run_btn.connect_clicked(clone!(@weak dialog, @weak pwd_entry, @weak run_btn => move |_| {
+        run_btn.set_sensitive(false);
+        run_btn.set_label("Cleaning...");
+        let pwd = pwd_entry.text().to_string();
+        pwd_entry.set_text("");
+        let pwd_opt = if pwd.is_empty() { None } else { Some(pwd) };
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let res = crate::backend::memory::run_safe_boost(pwd_opt.as_deref());
+            drop(pwd_opt);
+            let _ = tx.send(res);
+        });
+
+        let p_weak = parent_weak.clone();
+        glib::timeout_add_local(
+            Duration::from_millis(120),
+            clone!(@weak dialog, @weak run_btn => @default-return glib::ControlFlow::Break, move || {
+                match rx.try_recv() {
+                    Ok(Ok(report)) => {
+                        dialog.close();
+                        let p = p_weak.as_ref().and_then(|w| w.upgrade());
+                        open_generic_info_dialog(p.as_ref(), "Memory Boost Complete", &report.summary());
+                        glib::ControlFlow::Break
+                    }
+                    Ok(Err(err)) => {
+                        run_btn.set_sensitive(true);
+                        run_btn.set_label("Clean Cache Safely");
+                        let p = p_weak.as_ref().and_then(|w| w.upgrade());
+                        open_generic_info_dialog(p.as_ref(), "Memory Boost Error", &err.message());
+                        glib::ControlFlow::Break
+                    }
+                    Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        run_btn.set_sensitive(true);
+                        run_btn.set_label("Clean Cache Safely");
+                        glib::ControlFlow::Break
+                    }
+                }
+            }),
+        );
+    }));
+
+    btn_row.append(&cancel_btn);
+    btn_row.append(&run_btn);
+
+    vbox.append(&title);
+    vbox.append(&desc);
+    vbox.append(&card);
+    vbox.append(&pwd_entry);
+    vbox.append(&btn_row);
+    dialog.set_child(Some(&vbox));
+    dialog.present();
 }
 
 fn open_generic_info_dialog(parent_win: Option<&Window>, title: &str, text: &str) {
@@ -572,7 +750,7 @@ fn build_cpu_panel() -> (GtkBox, Label, Label, Label, Label, FlowBox) {
         .hscrollbar_policy(PolicyType::Never)
         .vscrollbar_policy(PolicyType::Automatic)
         .child(&flow_box)
-        .height_request(230)
+        .height_request(265)
         .build();
 
     let cores_wrapper = GtkBox::new(Orientation::Vertical, 0);
@@ -706,11 +884,7 @@ fn build_mid_panel() -> (GtkBox, Label, Label, ProgressBar, Label) {
 
     boost_btn.connect_clicked(|btn| {
         if let Some(root_w) = btn.root().and_then(|r| r.downcast::<Window>().ok()) {
-            open_generic_info_dialog(
-                Some(&root_w),
-                "Memory Optimizer",
-                "This feature will be enabled in future versions.",
-            );
+            open_memory_boost_dialog(Some(&root_w));
         }
     });
 
@@ -840,7 +1014,8 @@ fn create_gpu_card(gpu: &GpuSnapshot) -> GpuViews {
 
 fn update_ui_animated(w: &DashboardWidgets, snap: &SystemSnapshot, vs: &VisualState) {
     w.cpu_brand_lbl.set_label(&snap.cpu_name);
-    w.total_cpu_lbl.set_label(&format!("{:.1} %", vs.cpu_usage));
+    // Display exact live CPU usage on text readout (no EMA lag).
+    w.total_cpu_lbl.set_label(&format!("{:.1} %", snap.cpu_usage));
 
     if snap.cpu_freq_ghz > 0.0 {
         w.max_freq_lbl
@@ -899,7 +1074,6 @@ fn update_ui_animated(w: &DashboardWidgets, snap: &SystemSnapshot, vs: &VisualSt
     let cpu_temp_str = snap
         .cpu_temp
         .map_or("N/A".to_string(), |t| format!("{:.0}°C", t));
-    let mut usage_iter = snap.cores_usage.iter();
 
     for i in 0..c_views.len() {
         if let Some(view) = c_views.get(i) {
@@ -910,7 +1084,7 @@ fn update_ui_animated(w: &DashboardWidgets, snap: &SystemSnapshot, vs: &VisualSt
                     view.usage.set_label("OFFLINE");
                 } else {
                     child.remove_css_class("core-offline");
-                    let usage = usage_iter.next().cloned().unwrap_or(0.0);
+                    let usage = snap.cores_usage.get(i).cloned().unwrap_or(0.0);
                     view.usage
                         .set_label(&format!("{:.0}% | {}", usage, cpu_temp_str));
                 }
@@ -970,10 +1144,7 @@ fn update_ui_animated(w: &DashboardWidgets, snap: &SystemSnapshot, vs: &VisualSt
             }
 
             if gpu.is_integrated {
-                view.vram_lbl.set_label(&format!(
-                    "{:.1}/{:.1} GB (Shared)",
-                    gpu.vram_used_gb, gpu.vram_total_gb
-                ));
+                view.vram_lbl.set_label("Shared");
             } else if gpu.vram_total_gb > 0.0 {
                 view.vram_lbl.set_label(&format!(
                     "{:.1}/{:.1} GB",
@@ -1038,22 +1209,23 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
         }),
     );
 
+    // Efficient 5 Hz smoothing tick (avoids 30 FPS idle redraws in a power management app).
     glib::timeout_add_local(
-        Duration::from_millis(33),
+        Duration::from_millis(200),
         clone!(@strong widgets, @strong target_snapshot, @strong visual_state => @default-return glib::ControlFlow::Continue, move || {
             let target = target_snapshot.borrow();
             let mut vs = visual_state.borrow_mut();
 
-            vs.cpu_usage += (target.cpu_usage - vs.cpu_usage) * 0.15;
+            vs.cpu_usage += (target.cpu_usage - vs.cpu_usage) * 0.45;
 
             let target_mem_frac = if target.mem_total_gb > 0.0 { target.mem_used_gb / target.mem_total_gb } else { 0.0 };
-            vs.mem_fraction += (target_mem_frac - vs.mem_fraction) * 0.15;
+            vs.mem_fraction += (target_mem_frac - vs.mem_fraction) * 0.45;
 
             if vs.gpus_util.len() != target.gpus.len() {
                 vs.gpus_util = target.gpus.iter().map(|g| g.util).collect();
             } else {
                 for (i, gpu) in target.gpus.iter().enumerate() {
-                    vs.gpus_util[i] += (gpu.util - vs.gpus_util[i]) * 0.15;
+                    vs.gpus_util[i] += (gpu.util - vs.gpus_util[i]) * 0.45;
                 }
             }
 
@@ -1077,17 +1249,12 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
         .margin_bottom(15)
         .build();
 
-    let apply_theme_hook: std::boxed::Box<dyn Fn(&str)> =
-        std::boxed::Box::new(move |color: &str| {
-            apply_theme(color);
-        });
-
     let open_dialog_hook: std::boxed::Box<dyn Fn(Option<&Window>, &str, &str)> =
         std::boxed::Box::new(move |parent: Option<&Window>, title: &str, text: &str| {
             open_generic_info_dialog(parent, title, text);
         });
 
-    let settings_view = settings::build_settings_panel(apply_theme_hook, open_dialog_hook);
+    let settings_view = settings::build_settings_panel(open_dialog_hook);
     revealer.set_child(Some(&settings_view));
 
     toggle_btn.connect_toggled(clone!(@weak revealer => move |btn| {
@@ -1096,22 +1263,8 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
         btn.set_icon_name("preferences-system-symbolic");
     }));
 
-    let click_gesture = gtk4::GestureClick::new();
-    click_gesture.connect_pressed(clone!(@weak toggle_btn => move |_, _, _, _| {
-        if toggle_btn.is_active() {
-            toggle_btn.set_active(false);
-        }
-    }));
-    main_box.add_controller(click_gesture);
-
     container.append(&toggle_btn);
     container.append(&revealer);
-
-    let saved_color = load_theme_from_disk();
-    glib::idle_add_local(move || {
-        apply_theme(&saved_color);
-        glib::ControlFlow::Break
-    });
 
     container
 }

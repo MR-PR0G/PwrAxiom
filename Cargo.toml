@@ -1,7 +1,8 @@
 [package]
 name = "power_axiom"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
+authors = ["MrProg <https://github.com/MR-PR0G>"]
 
 [workspace]
 members = ["gatherer"]
@@ -46,9 +47,9 @@ APP_EXEC="${HERE}/usr/bin/power_axiom"
 
 if [ "$EUID" -ne 0 ]; then
     if command -v pkexec &> /dev/null; then
-        exec pkexec env DISPLAY="$DISPLAY" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" "$APP_EXEC" "$@"
+        exec pkexec env DISPLAY="$DISPLAY" WAYLAND_DISPLAY="$WAYLAND_DISPLAY" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" XAUTHORITY="$XAUTHORITY" "$APP_EXEC" "$@"
     elif command -v xhost &> /dev/null; then
-        xhost +si:localuser:root > /dev/null 2>&1
+        xhost +SI:localuser:root > /dev/null 2>&1 || true
         exec sudo -E dbus-run-session "$APP_EXEC" "$@"
     else
         exec sudo "$APP_EXEC" "$@"
