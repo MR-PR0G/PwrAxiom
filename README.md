@@ -1,6 +1,6 @@
 # ⚡ Power Axiom
 
-![Version](https://img.shields.io/badge/Version-0.3.0-blue.svg)
+![Version](https://img.shields.io/badge/Version-0.4.0-blue.svg)
 ![Platform](https://img.shields.io/badge/Platform-Linux-lightgrey.svg)
 ![GTK](https://img.shields.io/badge/GUI-GTK4-green.svg)
 ![Rust](https://img.shields.io/badge/Language-Rust-orange.svg)
@@ -32,17 +32,14 @@
 
 ---
 
-## ✨ Key Features (v0.3.0)
+## ✨ Key Features (v0.4.0)
 
-* 🎛️ **Smart Hardware Profiles:** Five profiles (`Ultra Save`, `Save`, `Balanced`, `Performance`, and `Custom Setup`) tailored to your exact CPU driver (`intel_pstate`, `amd-pstate-epp`, `intel_cpufreq`, `acpi-cpufreq`, or generic).
-* 🤝 **Daemon-Aware Execution:** Automatically detects and coordinates with `power-profiles-daemon` (`powerprofilesctl`) for passwordless switching, and warns about active daemons (`tuned`, `tlp`).
-* 🔍 **Before → After Confirmation Preview:** Every profile switch opens a modern confirmation dialog displaying exact planned changes (`current → target`) before modifying system parameters.
-* 🛠️ **Unified Custom Setup:** Fine-grained, safety-bounded controls for scaling governor, EPP, max CPU frequency cap (`35%–100%`), Turbo/Boost, optional core cap (`0 = all`), bounded undervolt offset (`-50..0 mV`, applied only if supported/unlocked), display-safe GPU power target, PCIe ASPM, SATA ALPM, USB autosuspend (HID keyboards/mice always excluded), audio power save, Wi-Fi power save, VM writeback, and NMI watchdog.
-* ⚡ **Real Memory Boost:** Inspects live RAM/cache/swap breakdown from `/proc/meminfo` and safely reclaims Linux page/slab cache (`sync && drop_caches=3`) without closing any running applications.
-* 📊 **Accurate Real-Time Monitoring:** Direct `/proc/stat` total and per-core CPU utilization (500ms polling, zero EMA lag on numeric readouts), online-core frequency averaging, RAPL wrap-around handling, and multi-vendor GPU telemetry (NVIDIA / AMD / Intel) via `gatherer` / `nvtop`.
-* 🎨 **GTK4-Native Liquid Glass UI:** Uses `@define-color` and a single reusable `CssProvider` with XDG-compliant persistence (`~/.config/pwraxiom/`), compatible across GTK 4.6–4.18+.
-* 🛡️ **Polkit + Tiling-WM Fallback:** Uses `pkexec` when a Polkit GUI agent is active, and gracefully offers a one-time `sudo` password prompt (never stored) on tiling Wayland compositors like Niri, Hyprland, or Sway.
-* 🐧 **Cross-Distro Installer:** Supports Arch, Debian 13+/Ubuntu, Fedora/RHEL, and openSUSE using runtime packages (no `-dev` bloat) and proper `pkexec`/`polkitd` handling.
+* 🎛️ **Smart Hardware Profiles:** Five profiles (`Ultra Save`, `Save`, `Balanced`, `Performance`, and `Custom Setup`) tailored to your exact CPU driver (`intel_pstate`, `amd-pstate-epp`, `intel_cpufreq`, `acpi-cpufreq`, or generic) with **NVIDIA power limit (`nvidia-smi -pl`)**, **Intel RAPL PL1**, and **readback verification** (`governor`, `epp`, `aspm`).
+* 🔄 **Baseline Snapshot & Restore:** Automatically saves the initial system sysfs state (`~/.config/pwraxiom/baseline.json`) before the first profile change so you can safely roll back.
+* 🪶 **Ultra-Lightweight Background Daemon (`--daemon`):** Optional headless `systemd --user` service (`pwraxiom-daemon.service`) monitoring **AC ↔ Battery** transitions (auto-switching `powerprofilesctl`) and **runaway CPU processes** with desktop notifications (`notify-send`) — zero GTK overhead.
+* 🔋 **Battery & Laptop Health:** Displays live AC/Battery status, charge percentage, remaining time, and battery health (`energy_full / energy_full_design`).
+* 🛡️ **Allowlisted Polkit Helper:** Ships `/usr/local/bin/pwraxiom-helper` and `/usr/share/polkit-1/actions/com.pwraxiom.policy` with strict argument validation (no arbitrary shell execution), plus graceful one-time `sudo` fallback on tiling compositors.
+* 🧹 **Real Memory Boost & Fork Stability:** Non-destructive cache reclaim (`sync && drop_caches=3`) and fixed `gatherer/src/platform/linux/fork.rs` (`waitpid` timeout + `SIGKILL` + `libc::_exit`) preventing hung/zombie child processes.
 
 ---
 

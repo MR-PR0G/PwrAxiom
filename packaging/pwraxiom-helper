@@ -1,0 +1,289 @@
+#!/usr/bin/env bash
+# Strict allowlisted privileged helper for Power Axiom.
+# Invoked via: pkexec /usr/local/bin/pwraxiom-helper <subcommand> [arg]
+# Arbitrary shell execution is intentionally NOT supported.
+
+set -euo pipefail
+
+export PATH="/usr/sbin:/usr/bin:/sbin:/bin"
+
+usage_err() {
+    echo "pwraxiom-helper: $*" >&2
+    exit 2
+}
+
+is_uint() {
+    [[ "$1" =~ ^[0-9]+$ ]]
+}
+
+require_argc() {
+    local expected="$1"
+    local actual="$2"
+    if [[ "$actual" -ne "$expected" ]]; then
+        usage_err "expected $expected argument(s), got $actual"
+    fi
+}
+
+cmd="${1:-}"
+if [[ -z "$cmd" ]]; then
+    usage_err "missing subcommand"
+fi
+shift
+
+case "$cmd" in
+    governor)
+        require_argc 1 "$#"
+        val="$1"
+        [[ "$val" =~ ^[a-z_]+$ ]] || usage_err "invalid governor: $val"
+        avail_file="/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors"
+        if [[ -r "$avail_file" ]]; then
+            avail=" $(<"$avail_file") "
+            [[ "$avail" == *" $val "* ]] || usage_err "governor not available: $val"
+        else
+            echo "pwraxiom-helper: scaling_available_governors not readable" >&2
+            exit 1
+        fi
+        for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
+            [[ -w "$f" ]] && printf '%s\n' "$val" > "$f"
+        done
+        ;;
+
+    epp)
+        require_argc 1 "$#"
+        val="$1"
+        [[ "$val" =~ ^[a-z_]+$ ]] || usage_err "invalid epp: $val"
+        avail_file="/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_available_preferences"
+        if [[ -r "$avail_file" ]]; then
+            avail=" $(<"$avail_file") "
+            [[ "$avail" == *" $val "* ]] || usage_err "epp not available: $val"
+        else
+            echo "pwraxiom-helper: energy_performance_available_preferences not readable" >&2
+            exit 1
+        fi
+        for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
+            [[ -w "$f" ]] && printf '%s\n' "$val" > "$f"
+        done
+        ;;
+
+    max-perf-pct)
+        require_argc 1 "$#"
+        val="$1"
+        is_uint "$val" || usage_err "invalid max-perf-pct: $val"
+        (( val >= 35 && val <= 100 )) || usage_err "max-perf-pct out of range (35..100): $val"
+        target="/sys/devices/system/cpu/intel_pstate/max_perf_pct"
+        if [[ -w "$target" ]]; then
+            printf '%s\n' "$val" > "$target"
+        fi
+        ;;
+
+    no-turbo)
+        require_argc 1 "$#"
+        val="$1"
+        [[ "$val" == "0" || "$val" == "1" ]] || usage_err "invalid no-turbo (0|1): $val"
+        target="/sys/devices/system/cpu/intel_pstate/no_turbo"
+        if [[ -w "$target" ]]; then
+            printf '%s\n' "$val" > "$target"
+        fi
+        ;;
+
+    boost)
+        require_argc 1 "$#"
+        val="$1"
+        [[ "$val" == "0" || "$val" == "1" ]] || usage_err "invalid boost (0|1): $val"
+        target="/sys/devices/system/cpu/cpufreq/boost"
+        if [[ -w "$target" ]]; then
+            printf '%s\n' "$val" > "$target"
+        fi
+        ;;
+
+    aspm)
+        require_argc 1 "$#"
+        val="$1"
+        [[ "$val" =~ ^[a-z]+$ ]] || usage_err "invalid aspm policy: $val"
+        target="/sys/module/pcie_aspm/parameters/policy"
+        if [[ -r "$target" ]]; then
+            raw="$(<"$target")"
+            clean="${raw//[/}"
+            clean="${clean//]/}"
+            avail=" $clean "
+            [[ "$avail" == *" $val "* ]] || usage_err "aspm policy not available: $val"
+            [[ -w "$target" ]] && printf '%s\n' "$val" > "$target"
+        fi
+        ;;
+
+    sata-alpm)
+        require_argc 1 "$#"
+        val="$1"
+        case "$val" in
+            min_power|med_power_with_dipm|max_performance) ;;
+            *) usage_err "invalid sata-alpm policy: $val" ;;
+        esac
+        for f in /sys/class/scsi_host/host*/link_power_management_policy; do
+            [[ -w "$f" ]] && printf '%s\n' "$val" > "$f"
+        done
+        ;;
+
+    hda-power-save)
+        require_argc 1 "$#"
+        val="$1"
+        [[ "$val" == "0" || "$val" == "1" ]] || usage_err "invalid hda-power-save (0|1): $val"
+        target="/sys/module/snd_hda_intel/parameters/power_save"
+        if [[ -w "$target" ]]; then
+            printf '%s\n' "$val" > "$target"
+        fi
+        ;;
+
+    usb-autosuspend)
+        require_argc 1 "$#"
+        val="$1"
+        [[ "$val" == "auto" || "$val" == "on" ]] || usage_err "invalid usb-autosuspend (auto|on): $val"
+        for ctrl in /sys/bus/usb/devices/*/power/control; do
+            [[ -w "$ctrl" ]] || continue
+            dev_dir="${ctrl%/power/control}"
+            if [[ "$val" == "auto" ]]; then
+                is_hid=0
+                if [[ -r "$dev_dir/bInterfaceClass" ]] && [[ "$(<"$dev_dir/bInterfaceClass")" == "03" ]]; then
+                    is_hid=1
+                else
+                    for icls in "$dev_dir"/*:*/bInterfaceClass; do
+                        if [[ -r "$icls" ]] && [[ "$(<"$icls")" == "03" ]]; then
+                            is_hid=1
+                            break
+                        fi
+                    done
+                fi
+                [[ "$is_hid" -eq 1 ]] && continue
+            fi
+            printf '%s\n' "$val" > "$ctrl" || true
+        done
+        ;;
+
+    wifi-power-save)
+        require_argc 1 "$#"
+        val="$1"
+        [[ "$val" == "on" || "$val" == "off" ]] || usage_err "invalid wifi-power-save (on|off): $val"
+        if command -v iw >/dev/null 2>&1; then
+            for wdir in /sys/class/net/*/wireless; do
+                [[ -d "$wdir" ]] || continue
+                iface="$(basename "${wdir%/wireless}")"
+                iw dev "$iface" set power_save "$val" 2>/dev/null || true
+            done
+        fi
+        ;;
+
+    writeback)
+        require_argc 1 "$#"
+        val="$1"
+        is_uint "$val" || usage_err "invalid writeback: $val"
+        (( val >= 100 && val <= 12000 )) || usage_err "writeback out of range (100..12000): $val"
+        target="/proc/sys/vm/dirty_writeback_centisecs"
+        if [[ -w "$target" ]]; then
+            printf '%s\n' "$val" > "$target"
+        fi
+        ;;
+
+    nmi-watchdog)
+        require_argc 1 "$#"
+        val="$1"
+        [[ "$val" == "0" || "$val" == "1" ]] || usage_err "invalid nmi-watchdog (0|1): $val"
+        target="/proc/sys/kernel/nmi_watchdog"
+        if [[ -w "$target" ]]; then
+            printf '%s\n' "$val" > "$target"
+        fi
+        ;;
+
+    drop-caches)
+        require_argc 0 "$#"
+        sync
+        printf '3\n' > /proc/sys/vm/drop_caches
+        ;;
+
+    intel-gpu-max)
+        require_argc 1 "$#"
+        req="$1"
+        is_uint "$req" || usage_err "invalid intel-gpu-max: $req"
+        for card in /sys/class/drm/card[0-9]*; do
+            [[ -d "$card" ]] || continue
+            min_f=""
+            max_f=""
+            target=""
+            if [[ -r "$card/gt_RPn_freq_mhz" && -r "$card/gt_RP0_freq_mhz" && -w "$card/gt_max_freq_mhz" ]]; then
+                min_f="$(<"$card/gt_RPn_freq_mhz")"
+                max_f="$(<"$card/gt_RP0_freq_mhz")"
+                target="$card/gt_max_freq_mhz"
+            elif [[ -r "$card/gt/gt0/rps_RPn_freq_mhz" && -r "$card/gt/gt0/rps_RP0_freq_mhz" && -w "$card/gt/gt0/rps_max_freq_mhz" ]]; then
+                min_f="$(<"$card/gt/gt0/rps_RPn_freq_mhz")"
+                max_f="$(<"$card/gt/gt0/rps_RP0_freq_mhz")"
+                target="$card/gt/gt0/rps_max_freq_mhz"
+            fi
+            if [[ -n "$target" ]] && is_uint "$min_f" && is_uint "$max_f" && (( max_f >= min_f )); then
+                clamped="$req"
+                (( clamped < min_f )) && clamped="$min_f"
+                (( clamped > max_f )) && clamped="$max_f"
+                printf '%s\n' "$clamped" > "$target"
+            fi
+        done
+        ;;
+
+    amd-gpu-dpm)
+        require_argc 1 "$#"
+        val="$1"
+        case "$val" in
+            low|auto|high) ;;
+            *) usage_err "invalid amd-gpu-dpm (low|auto|high): $val" ;;
+        esac
+        for f in /sys/class/drm/card[0-9]*/device/power_dpm_force_performance_level; do
+            [[ -w "$f" ]] && printf '%s\n' "$val" > "$f"
+        done
+        ;;
+
+    nvidia-pl)
+        require_argc 1 "$#"
+        req="$1"
+        is_uint "$req" || usage_err "invalid nvidia-pl: $req"
+        if ! command -v nvidia-smi >/dev/null 2>&1; then
+            exit 0
+        fi
+        power_info="$(nvidia-smi -q -d POWER 2>/dev/null || true)"
+        min_w="$(awk -F: '/Min Power Limit/ { gsub(/[^0-9.]/, "", $2); if ($2 != "") { print int($2 + 0.9999); exit } }' <<< "$power_info")"
+        max_w="$(awk -F: '/Max Power Limit/ { gsub(/[^0-9.]/, "", $2); if ($2 != "") { print int($2); exit } }' <<< "$power_info")"
+        if is_uint "$min_w" && is_uint "$max_w" && (( max_w >= min_w && min_w > 0 )); then
+            clamped="$req"
+            (( clamped < min_w )) && clamped="$min_w"
+            (( clamped > max_w )) && clamped="$max_w"
+            nvidia-smi -pl "$clamped" >/dev/null
+        else
+            echo "pwraxiom-helper: could not determine NVIDIA power limit bounds" >&2
+            exit 1
+        fi
+        ;;
+
+    rapl-pl)
+        require_argc 1 "$#"
+        req_w="$1"
+        is_uint "$req_w" || usage_err "invalid rapl-pl: $req_w"
+        rapl_dir="/sys/class/powercap/intel-rapl:0"
+        target="$rapl_dir/constraint_0_power_limit_uw"
+        [[ -w "$target" ]] || exit 0
+        req_uw=$(( req_w * 1000000 ))
+        min_uw=5000000
+        max_uw=500000000
+        if [[ -r "$rapl_dir/constraint_0_max_power_uw" ]]; then
+            hw_max="$(<"$rapl_dir/constraint_0_max_power_uw")"
+            if is_uint "$hw_max" && (( hw_max > 0 )); then
+                max_uw="$hw_max"
+            fi
+        fi
+        if (( max_uw < min_uw )); then
+            min_uw="$max_uw"
+        fi
+        clamped="$req_uw"
+        (( clamped < min_uw )) && clamped="$min_uw"
+        (( clamped > max_uw )) && clamped="$max_uw"
+        printf '%s\n' "$clamped" > "$target"
+        ;;
+
+    *)
+        usage_err "unknown subcommand: $cmd"
+        ;;
+esac

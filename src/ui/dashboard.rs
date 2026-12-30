@@ -33,6 +33,7 @@ pub struct SystemSnapshot {
     pub gpus: Vec<GpuSnapshot>,
     pub system_total_power_w: f64,
     pub system_avg_temp_c: f64,
+    pub battery: crate::backend::BatteryInfo,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -481,6 +482,7 @@ pub fn init_and_start_hardware_polling() -> mpsc::Receiver<SystemSnapshot> {
                 } else {
                     0.0
                 };
+                snap.battery = crate::backend::battery::read_battery_info();
                 snap
             }));
 
@@ -532,6 +534,7 @@ struct DashboardWidgets {
 
     system_pwr_lbl: Label,
     system_temp_lbl: Label,
+    battery_lbl: Label,
     mem_bar: ProgressBar,
     mem_lbl: Label,
 
@@ -819,7 +822,7 @@ fn build_cpu_panel() -> (GtkBox, Label, Label, Label, Label, FlowBox) {
     )
 }
 
-fn build_mid_panel() -> (GtkBox, Label, Label, ProgressBar, Label) {
+fn build_mid_panel() -> (GtkBox, Label, Label, Label, ProgressBar, Label) {
     let mid_section = GtkBox::new(Orientation::Vertical, 15);
     mid_section.set_hexpand(true);
     mid_section.set_valign(Align::Center);
@@ -893,14 +896,23 @@ fn build_mid_panel() -> (GtkBox, Label, Label, ProgressBar, Label) {
     mem_box.append(&mem_lbl);
     mem_box.append(&boost_btn);
 
+    let battery_lbl = Label::builder()
+        .label("AC / No Battery")
+        .css_classes(["auth-sub"])
+        .halign(Align::Center)
+        .justify(gtk4::Justification::Center)
+        .build();
+
     mid_section.append(&pwr_box);
     mid_section.append(&temp_box);
+    mid_section.append(&battery_lbl);
     mid_section.append(&mem_box);
 
     (
         mid_section,
         system_pwr_lbl,
         system_temp_lbl,
+        battery_lbl,
         mem_bar,
         mem_lbl,
     )
@@ -1045,6 +1057,33 @@ fn update_ui_animated(w: &DashboardWidgets, snap: &SystemSnapshot, vs: &VisualSt
         w.system_temp_lbl.set_label("N/A");
     }
 
+    if snap.battery.present {
+        let state = if snap.battery.on_ac {
+            snap.battery.status.as_str()
+        } else {
+            "Battery"
+        };
+        let cap = snap
+            .battery
+            .capacity_pct
+            .map(|c| format!("{}%", c))
+            .unwrap_or_else(|| "N/A".to_string());
+        let health = snap
+            .battery
+            .health_pct
+            .map(|h| format!(" • Health {:.0}%", h))
+            .unwrap_or_default();
+        let eta = snap
+            .battery
+            .time_remaining_mins
+            .map(|m| format!(" • {}h {:02}m", m / 60, m % 60))
+            .unwrap_or_default();
+        w.battery_lbl
+            .set_label(&format!("{} {}{}{}", state, cap, eta, health));
+    } else {
+        w.battery_lbl.set_label("AC Power (Desktop)");
+    }
+
     w.mem_bar.set_fraction(vs.mem_fraction);
     w.mem_lbl.set_label(&format!(
         "{:.1} / {:.1} GB",
@@ -1166,7 +1205,8 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
 
     let (left_sec, cpu_brand_lbl, total_cpu_lbl, max_freq_lbl, cpu_pwr_lbl, flow_box) =
         build_cpu_panel();
-    let (mid_sec, system_pwr_lbl, system_temp_lbl, mem_bar, mem_lbl) = build_mid_panel();
+    let (mid_sec, system_pwr_lbl, system_temp_lbl, battery_lbl, mem_bar, mem_lbl) =
+        build_mid_panel();
     let right_sec = GtkBox::new(Orientation::Horizontal, 15);
     right_sec.add_css_class("gpu-container");
 
@@ -1184,6 +1224,7 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
         cpu_pwr_lbl,
         system_pwr_lbl,
         system_temp_lbl,
+        battery_lbl,
         mem_bar,
         mem_lbl,
         core_views: RefCell::new(Vec::new()),

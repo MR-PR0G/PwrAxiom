@@ -1,0 +1,12 @@
+[Unit]
+Description=Power Axiom background power profile daemon
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/pwraxiom --daemon
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target

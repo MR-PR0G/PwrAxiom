@@ -50,6 +50,7 @@ macro_rules! message {
         $crate::logging::Logger::log_message($domain, format_args!($($arg)*));
     }}
 }
+#[allow(unused_imports)]
 pub(crate) use message;
 
 #[allow(unused)]
@@ -58,6 +59,7 @@ macro_rules! info {
         $crate::logging::Logger::log_info($domain, format_args!($($arg)*));
     }}
 }
+#[allow(unused_imports)]
 pub(crate) use info;
 
 #[allow(unused)]

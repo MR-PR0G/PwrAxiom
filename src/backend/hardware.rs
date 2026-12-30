@@ -30,6 +30,10 @@ pub struct HardwareCapabilities {
     pub intel_gpu_max_mhz: Option<u32>,
     pub has_amd_gpu_dpm: bool,
     pub has_nvidia_smi: bool,
+    pub nvidia_min_w: Option<u32>,
+    pub nvidia_max_w: Option<u32>,
+    pub has_rapl_pl1: bool,
+    pub rapl_pl1_max_w: Option<u32>,
     pub has_iw: bool,
     pub cpu_min_freq_khz: Option<u64>,
     pub cpu_max_freq_khz: Option<u64>,
@@ -71,6 +75,14 @@ impl HardwareManager {
         let cpu_max_freq_khz = read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
             .and_then(|s| s.parse::<u64>().ok());
 
+        let has_nvidia_smi = command_exists("nvidia-smi");
+        let (nvidia_min_w, nvidia_max_w) = if has_nvidia_smi {
+            find_nvidia_power_bounds()
+        } else {
+            (None, None)
+        };
+        let rapl_pl1_max_w = find_rapl_pl1_max_w();
+
         HardwareCapabilities {
             cpu_count,
             scaling_driver,
@@ -98,7 +110,11 @@ impl HardwareManager {
             intel_gpu_min_mhz,
             intel_gpu_max_mhz,
             has_amd_gpu_dpm: has_amd_gpu_dpm(),
-            has_nvidia_smi: command_exists("nvidia-smi"),
+            has_nvidia_smi,
+            nvidia_min_w,
+            nvidia_max_w,
+            has_rapl_pl1: rapl_pl1_max_w.is_some(),
+            rapl_pl1_max_w,
             has_iw: command_exists("iw"),
             cpu_min_freq_khz,
             cpu_max_freq_khz,
@@ -214,6 +230,56 @@ fn find_intel_gpu_freq_bounds() -> (Option<u32>, Option<u32>) {
         }
     }
     (None, None)
+}
+
+fn find_nvidia_power_bounds() -> (Option<u32>, Option<u32>) {
+    let out = Command::new("nvidia-smi")
+        .args(["--query-gpu=power.min_limit,power.max_limit", "--format=csv,noheader,nounits"])
+        .output();
+    if let Ok(o) = out {
+        if o.status.success() {
+            let line = String::from_utf8_lossy(&o.stdout);
+            if let Some(first) = line.lines().next() {
+                let mut parts = first.split(',').map(|s| s.trim());
+                let min_w = parts.next().and_then(|s| s.parse::<f64>().ok()).map(|v| v.ceil() as u32);
+                let max_w = parts.next().and_then(|s| s.parse::<f64>().ok()).map(|v| v.floor() as u32);
+                if let (Some(mn), Some(mx)) = (min_w, max_w) {
+                    if mn > 0 && mx >= mn {
+                        return (Some(mn), Some(mx));
+                    }
+                }
+            }
+        }
+    }
+    (None, None)
+}
+
+fn find_rapl_pl1_max_w() -> Option<u32> {
+    let entries = fs::read_dir("/sys/class/powercap").ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = fs::read_to_string(p.join("name")).ok()?.trim().to_lowercase();
+        if !name.starts_with("package") {
+            continue;
+        }
+        let pl1 = p.join("constraint_0_power_limit_uw");
+        let max_p = p.join("constraint_0_max_power_uw");
+        if pl1.exists() {
+            let max_uw = fs::read_to_string(&max_p)
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .or_else(|| {
+                    fs::read_to_string(&pl1)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u64>().ok())
+                })?;
+            let w = (max_uw / 1_000_000) as u32;
+            if w > 0 && w <= 500 {
+                return Some(w);
+            }
+        }
+    }
+    None
 }
 
 fn has_amd_gpu_dpm() -> bool {

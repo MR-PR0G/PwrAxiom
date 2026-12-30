@@ -221,6 +221,9 @@ impl ProfileRegistry {
         let caps = hw.probe();
         let mut report = ApplyReport::default();
 
+        // Save baseline snapshot once before the first tuning operation.
+        let _ = crate::backend::snapshot::ensure_saved();
+
         // 1. Daemon-first integration (skip for Custom so user's explicit settings win).
         let mut daemon_applied = false;
         let ppd_active = caps
@@ -329,7 +332,38 @@ impl ProfileRegistry {
             )));
         }
 
+        // Readback verification of key kernel parameters after applying.
+        let verify_gov = read_sys("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
+        let verify_epp = read_sys("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference");
+        let verify_aspm = read_active_aspm();
+        report.warnings.push(format!(
+            "Verified state: governor={}, epp={}, aspm={}",
+            verify_gov, verify_epp, verify_aspm
+        ));
+
         Ok(report)
+    }
+
+    /// Restores the saved baseline sysfs snapshot created before the first profile change.
+    pub fn restore_baseline(sudo_password: Option<&str>) -> Result<ApplyReport, ApplyError> {
+        let baseline = crate::backend::snapshot::load().ok_or_else(|| {
+            ApplyError::Failed("No baseline snapshot found yet. Apply a profile first to capture one.".to_string())
+        })?;
+        let script = crate::backend::snapshot::build_restore_script(&baseline);
+        let exec_res = match sudo_password {
+            Some(pwd) => execute_with_sudo(pwd, &script),
+            None => execute_privileged(&script),
+        };
+        match exec_res {
+            Ok(_) => Ok(ApplyReport {
+                applied: vec!["Restored initial system baseline snapshot".to_string()],
+                ..Default::default()
+            }),
+            Err(ExecError::NoPolkitAgent) => Err(ApplyError::NeedsSudoPassword(
+                "No Polkit authentication agent is running. Enter your sudo password once to restore the baseline.".to_string(),
+            )),
+            Err(e) => Err(ApplyError::Failed(e.message())),
+        }
     }
 }
 
@@ -640,6 +674,48 @@ fn build_profile_steps(
             command: format!(
                 "for f in /sys/class/drm/card*/device/power_dpm_force_performance_level; do [ -w \"$f\" ] && echo {} > \"$f\" || true; done; true",
                 level
+            ),
+        });
+    }
+    if let (Some(min_w), Some(max_w)) = (caps.nvidia_min_w, caps.nvidia_max_w) {
+        let target_w = match target_gpu {
+            GpuMode::LowPower => {
+                if profile == Profile::UltraSave {
+                    min_w
+                } else {
+                    min_w + ((max_w.saturating_sub(min_w)) * 40) / 100
+                }
+            }
+            GpuMode::Balanced => min_w + ((max_w.saturating_sub(min_w)) * 75) / 100,
+            GpuMode::HighPerformance => max_w,
+        }
+        .clamp(min_w, max_w);
+        steps.push(Step {
+            label: format!("NVIDIA power limit → {} W", target_w),
+            subsystem: "NVIDIA Power Limit".to_string(),
+            current: format!("{}–{} W", min_w, max_w),
+            target: format!("{} W", target_w),
+            command: format!("nvidia-smi -pl {} >/dev/null 2>&1 || true; true", target_w),
+        });
+    }
+    if let Some(max_w) = caps.rapl_pl1_max_w {
+        let pct = match profile {
+            Profile::UltraSave => 45,
+            Profile::Save => 70,
+            Profile::Balanced => 100,
+            Profile::Performance => 100,
+            Profile::Custom => target_freq_pct as u32,
+        };
+        let target_w = ((max_w * pct) / 100).clamp(5, max_w);
+        let target_uw = target_w as u64 * 1_000_000;
+        steps.push(Step {
+            label: format!("Intel RAPL PL1 → {} W", target_w),
+            subsystem: "CPU Power Limit (PL1)".to_string(),
+            current: format!("max {} W", max_w),
+            target: format!("{} W", target_w),
+            command: format!(
+                "for p in /sys/class/powercap/intel-rapl:*; do [ -f \"$p/name\" ] || continue; grep -q '^package' \"$p/name\" || continue; [ -w \"$p/constraint_0_power_limit_uw\" ] && echo {} > \"$p/constraint_0_power_limit_uw\" || true; done; true",
+                target_uw
             ),
         });
     }

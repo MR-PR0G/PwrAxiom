@@ -59,4 +59,11 @@ impl BackendManager {
         config::save_profile(profile);
         Ok(report)
     }
+
+    pub fn restore_baseline(
+        &mut self,
+        sudo_password: Option<&str>,
+    ) -> Result<ApplyReport, ApplyError> {
+        ProfileRegistry::restore_baseline(sudo_password)
+    }
 }

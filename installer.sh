@@ -10,7 +10,7 @@ NC='\033[0m'
 BOLD='\033[1m'
 
 echo -e "${BLUE}${BOLD}=========================================${NC}"
-echo -e "${BLUE}${BOLD}       Power Axiom Installer v0.3.0      ${NC}"
+echo -e "${BLUE}${BOLD}       Power Axiom Installer v0.4.0      ${NC}"
 echo -e "${BLUE}${BOLD}=========================================${NC}"
 
 if [ "$EUID" -ne 0 ]; then
@@ -43,10 +43,10 @@ else
 fi
 
 install_deps() {
-    local pkgs_arch=("gtk4" "glib2" "libdrm" "mesa" "cairo" "pango" "graphene" "dbus" "pciutils" "polkit" "curl")
-    local pkgs_debian=("libgtk-4-1" "libglib2.0-0t64" "libdrm2" "libvulkan1" "pciutils" "pkexec" "polkitd" "curl")
-    local pkgs_fedora=("gtk4" "glib2" "libdrm" "vulkan-loader" "pciutils" "polkit" "curl")
-    local pkgs_suse=("libgtk-4-1" "libglib-2_0-0" "libdrm2" "libvulkan1" "pciutils" "polkit" "curl")
+    local pkgs_arch=("gtk4" "glib2" "libdrm" "mesa" "cairo" "pango" "graphene" "dbus" "pciutils" "polkit" "curl" "iw" "lm_sensors" "cpupower")
+    local pkgs_debian=("libgtk-4-1" "libglib2.0-0t64" "libdrm2" "libvulkan1" "pciutils" "pkexec" "polkitd" "curl" "iw" "lm-sensors")
+    local pkgs_fedora=("gtk4" "glib2" "libdrm" "vulkan-loader" "pciutils" "polkit" "curl" "iw" "lm_sensors" "kernel-tools")
+    local pkgs_suse=("libgtk-4-1" "libglib-2_0-0" "libdrm2" "libvulkan1" "pciutils" "polkit" "curl" "iw" "sensors" "cpupower")
 
     case "$OS_ID" in
         arch|manjaro|endeavouros|cachyos)
@@ -59,8 +59,9 @@ install_deps() {
             if apt-cache show libglib2.0-0t64 &>/dev/null && apt-cache show pkexec &>/dev/null; then
                 apt-get install -y "${pkgs_debian[@]}"
             else
-                apt-get install -y libgtk-4-1 libglib2.0-0 libdrm2 libvulkan1 pciutils policykit-1 curl
+                apt-get install -y libgtk-4-1 libglib2.0-0 libdrm2 libvulkan1 pciutils policykit-1 curl iw lm-sensors
             fi
+            apt-get install -y linux-cpupower || true
             ;;
         fedora|rhel|centos|rocky|almalinux)
             echo -e "${GREEN}Detected Fedora/RHEL-based system.${NC}"
@@ -78,14 +79,15 @@ install_deps() {
                 if apt-cache show libglib2.0-0t64 &>/dev/null && apt-cache show pkexec &>/dev/null; then
                     apt-get install -y "${pkgs_debian[@]}"
                 else
-                    apt-get install -y libgtk-4-1 libglib2.0-0 libdrm2 libvulkan1 pciutils policykit-1 curl
+                    apt-get install -y libgtk-4-1 libglib2.0-0 libdrm2 libvulkan1 pciutils policykit-1 curl iw lm-sensors
                 fi
+                apt-get install -y linux-cpupower || true
             elif [[ "$OS_LIKE" == *"fedora"* || "$OS_LIKE" == *"rhel"* ]]; then
                 dnf install -y "${pkgs_fedora[@]}"
             elif [[ "$OS_LIKE" == *"suse"* ]]; then
                 zypper --non-interactive install "${pkgs_suse[@]}"
             else
-                echo -e "${YELLOW}Warning: Unsupported distribution (${OS_ID}). Ensure GTK4 runtime, polkit (pkexec), and curl are installed.${NC}"
+                echo -e "${YELLOW}Warning: Unsupported distribution (${OS_ID}). Ensure GTK4 runtime, polkit (pkexec), curl, iw, lm-sensors, and cpupower are installed.${NC}"
             fi
             ;;
     esac
@@ -137,6 +139,27 @@ rm -f /usr/local/bin/pwraxiom-core /usr/local/bin/pwraxiom
 cp "$BINARY_SRC" /usr/local/bin/pwraxiom
 chmod 755 /usr/local/bin/pwraxiom
 
+echo -e "${BLUE}Installing privileged helper, Polkit policy, and user daemon unit...${NC}"
+if [ -f "./packaging/pwraxiom-helper" ]; then
+    install -m 755 "./packaging/pwraxiom-helper" /usr/local/bin/pwraxiom-helper
+else
+    echo -e "${YELLOW}Warning: ./packaging/pwraxiom-helper not found. Skipping helper install.${NC}"
+fi
+
+if [ -f "./packaging/com.pwraxiom.policy" ]; then
+    mkdir -p /usr/share/polkit-1/actions
+    install -m 644 "./packaging/com.pwraxiom.policy" /usr/share/polkit-1/actions/com.pwraxiom.policy
+else
+    echo -e "${YELLOW}Warning: ./packaging/com.pwraxiom.policy not found. Skipping Polkit policy install.${NC}"
+fi
+
+if [ -f "./packaging/pwraxiom-daemon.service" ]; then
+    mkdir -p /usr/lib/systemd/user
+    install -m 644 "./packaging/pwraxiom-daemon.service" /usr/lib/systemd/user/pwraxiom-daemon.service
+else
+    echo -e "${YELLOW}Warning: ./packaging/pwraxiom-daemon.service not found. Skipping daemon unit install.${NC}"
+fi
+
 ICON_SRC="./pwraxiomicon.png"
 ICON_DEST="/usr/share/icons/hicolor/256x256/apps/pwraxiom.png"
 if [ -f "$ICON_SRC" ]; then
@@ -177,3 +200,4 @@ echo -e "${GREEN}${BOLD}   Power Axiom Installed Successfully!   ${NC}"
 echo -e "${GREEN}${BOLD}=========================================${NC}"
 echo -e "${YELLOW}Run via terminal: ${BOLD}pwraxiom${NC}"
 echo -e "${YELLOW}Or launch from your desktop applications menu.${NC}"
+echo -e "${BLUE}Optional background daemon:${NC} systemctl --user enable --now pwraxiom-daemon.service"
