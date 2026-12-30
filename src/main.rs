@@ -20,8 +20,8 @@ fn run_daemon() -> ExitCode {
 
     loop {
         let bat = backend::battery::read_battery_info();
-        if bat.present {
-            if last_on_ac != Some(bat.on_ac) {
+        if bat.present
+            && last_on_ac != Some(bat.on_ac) {
                 if last_on_ac.is_some() && caps.has_powerprofilesctl {
                     let target = if bat.on_ac { "balanced" } else { "power-saver" };
                     if backend::executor::execute_command("powerprofilesctl", &["set", target])
@@ -35,7 +35,6 @@ fn run_daemon() -> ExitCode {
                 }
                 last_on_ac = Some(bat.on_ac);
             }
-        }
 
         let alerts = watchdog.check(caps.cpu_count);
         for alert in alerts {

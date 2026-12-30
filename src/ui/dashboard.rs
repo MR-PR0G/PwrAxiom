@@ -120,14 +120,13 @@ impl HardwareSupplement {
             for entry in entries.flatten() {
                 let p = entry.path();
                 if let Ok(typ) = std::fs::read_to_string(p.join("type")) {
-                    if typ.trim().to_lowercase() == "battery" {
-                        if p.join("power_now").exists()
-                            || (p.join("current_now").exists() && p.join("voltage_now").exists())
+                    if typ.trim().to_lowercase() == "battery"
+                        && (p.join("power_now").exists()
+                            || (p.join("current_now").exists() && p.join("voltage_now").exists()))
                         {
                             bat_path = Some(p);
                             break;
                         }
-                    }
                 }
             }
         }
@@ -402,7 +401,7 @@ pub fn init_and_start_hardware_polling() -> mpsc::Receiver<SystemSnapshot> {
                     .and_then(|s| {
                         s.trim()
                             .split('-')
-                            .last()
+                            .next_back()
                             .unwrap_or("0")
                             .parse::<usize>()
                             .ok()
@@ -453,11 +452,10 @@ pub fn init_and_start_hardware_polling() -> mpsc::Receiver<SystemSnapshot> {
                             vram_total_gb: g_stat.total_memory() as f64 / 1_073_741_824.0,
                         };
 
-                        if g_snap.is_integrated {
-                            if g_snap.temp_c == 0.0 {
+                        if g_snap.is_integrated
+                            && g_snap.temp_c == 0.0 {
                                 g_snap.temp_c = snap.cpu_temp.unwrap_or(0.0);
                             }
-                        }
 
                         if g_snap.pwr_w > 0.1 {
                             gpu_pwr_sum += g_snap.pwr_w;
@@ -1096,7 +1094,7 @@ fn update_ui_animated(w: &DashboardWidgets, snap: &SystemSnapshot, vs: &VisualSt
             let mini_box = GtkBox::new(Orientation::Horizontal, 2);
             mini_box.add_css_class("mini-core");
             let lbl_id = Label::builder()
-                .label(&format!("C{}:", i))
+                .label(format!("C{}:", i))
                 .css_classes(["mini-core-lbl"])
                 .build();
             let lbl_val = Label::builder()
@@ -1290,7 +1288,7 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
         .margin_bottom(15)
         .build();
 
-    let open_dialog_hook: std::boxed::Box<dyn Fn(Option<&Window>, &str, &str)> =
+    let open_dialog_hook: settings::DialogFn =
         std::boxed::Box::new(move |parent: Option<&Window>, title: &str, text: &str| {
             open_generic_info_dialog(parent, title, text);
         });

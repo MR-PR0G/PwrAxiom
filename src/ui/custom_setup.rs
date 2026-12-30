@@ -11,7 +11,7 @@ fn section_card(title: &str) -> GtkBox {
     let card = GtkBox::new(Orientation::Vertical, 10);
     card.add_css_class("theme-section-container");
     let lbl = Label::builder()
-        .label(&title.to_uppercase())
+        .label(title.to_uppercase())
         .css_classes(["cpu-brand"])
         .halign(Align::Start)
         .build();
@@ -76,7 +76,7 @@ where
         .halign(Align::Center)
         .build();
     let subtitle = Label::builder()
-        .label(&format!(
+        .label(format!(
             "Driver: {}  •  Cores: {}  •  Safe hardware bounds enforced",
             caps.scaling_driver.as_deref().unwrap_or("generic"),
             caps.cpu_count

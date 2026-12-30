@@ -117,7 +117,7 @@ fn open_confirm_profile_dialog(
     };
 
     let dialog = Window::builder()
-        .title(&format!("Confirm {} Profile", profile_name))
+        .title(format!("Confirm {} Profile", profile_name))
         .modal(true)
         .default_width(500)
         .default_height(460)
@@ -135,7 +135,7 @@ fn open_confirm_profile_dialog(
     vbox.set_margin_end(24);
 
     let title_lbl = Label::builder()
-        .label(&format!("Apply Profile: {}", profile_name))
+        .label(format!("Apply Profile: {}", profile_name))
         .css_classes(["auth-title"])
         .halign(Align::Center)
         .build();
@@ -179,7 +179,7 @@ fn open_confirm_profile_dialog(
                 .hexpand(true)
                 .build();
             let v = Label::builder()
-                .label(&format!("{} → {}", item.current, item.target))
+                .label(format!("{} → {}", item.current, item.target))
                 .css_classes(["preview-val"])
                 .halign(Align::End)
                 .build();
@@ -264,7 +264,7 @@ fn open_sudo_fallback_dialog(
     vbox.set_halign(Align::Center);
 
     let title_lbl = Label::builder()
-        .label(&format!("Apply {}", profile_name))
+        .label(format!("Apply {}", profile_name))
         .css_classes(["auth-title"])
         .build();
     let desc_lbl = Label::builder()
@@ -326,7 +326,7 @@ fn apply_profile_async(
     let root_win_weak = root_win_opt.as_ref().map(|w| w.downgrade());
 
     let dialog = Window::builder()
-        .title(&format!("Applying {}", profile_name))
+        .title(format!("Applying {}", profile_name))
         .modal(true)
         .default_width(400)
         .default_height(190)
@@ -346,7 +346,7 @@ fn apply_profile_async(
     vbox.set_halign(Align::Center);
 
     let status_lbl = Label::builder()
-        .label(&format!("Applying {} Profile...", profile_name))
+        .label(format!("Applying {} Profile...", profile_name))
         .css_classes(["auth-title"])
         .build();
     let progress_bar = ProgressBar::builder()

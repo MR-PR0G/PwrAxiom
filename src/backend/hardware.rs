@@ -172,6 +172,12 @@ impl HardwareManager {
     }
 }
 
+impl Default for HardwareManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 fn read_trimmed(path: &str) -> Option<String> {
     fs::read_to_string(path)
         .ok()

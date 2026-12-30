@@ -12,6 +12,7 @@ use std::time::Duration;
 use crate::config;
 
 pub type StdBox<T> = std::boxed::Box<T>;
+pub type DialogFn = StdBox<dyn Fn(Option<&Window>, &str, &str)>;
 
 pub const APP_NAME: &str = "Power Axiom";
 pub const AUTHOR: &str = "Mr.Prog";
@@ -136,9 +137,7 @@ fn is_remote_newer(remote: &str, local: &str) -> bool {
     false
 }
 
-pub fn build_settings_panel(
-    open_dialog_fn: StdBox<dyn Fn(Option<&Window>, &str, &str)>,
-) -> GtkBox {
+pub fn build_settings_panel(open_dialog_fn: DialogFn) -> GtkBox {
     let settings_panel = GtkBox::new(Orientation::Vertical, 0);
     settings_panel.add_css_class("settings-panel-box");
     settings_panel.set_size_request(760, -1);
@@ -215,7 +214,7 @@ pub fn build_settings_panel(
         .halign(Align::Center)
         .build();
     let version_lbl = Label::builder()
-        .label(&format!("Version: v{}", env!("CARGO_PKG_VERSION")))
+        .label(format!("Version: v{}", env!("CARGO_PKG_VERSION")))
         .css_classes(["auth-desc"])
         .halign(Align::Center)
         .build();
@@ -227,7 +226,7 @@ pub fn build_settings_panel(
         .justify(gtk4::Justification::Center)
         .build();
     let author_lbl = Label::builder()
-        .label(&format!("Author: {}", AUTHOR))
+        .label(format!("Author: {}", AUTHOR))
         .css_classes(["auth-desc"])
         .halign(Align::Center)
         .build();
@@ -263,6 +262,7 @@ pub fn build_settings_panel(
         .build();
 
     let open_dialog_rc = Rc::new(open_dialog_fn);
+    let restore_dialog_rc = open_dialog_rc.clone();
 
     update_btn.connect_clicked(clone!(@weak update_btn, @weak latest_version_lbl => move |_| {
         update_btn.set_sensitive(false);
@@ -345,8 +345,37 @@ pub fn build_settings_panel(
     let git_row = create_row("GitHub Repository", &link_btn);
     let update_row = create_row("Update Management", &update_btn);
 
+    let restore_btn = Button::builder()
+        .label("Restore Baseline")
+        .css_classes(["git-btn"])
+        .build();
+    restore_btn.connect_clicked(clone!(@weak restore_btn => move |_| {
+        let parent_window = restore_btn.root().and_then(|r| r.downcast::<Window>().ok());
+        let res = match crate::backend::BackendManager::global().lock() {
+            Ok(mut mgr) => mgr.restore_baseline(None),
+            Err(_) => Err(crate::backend::ApplyError::Failed(
+                "Failed to acquire backend lock.".to_string(),
+            )),
+        };
+        match res {
+            Ok(report) => (*restore_dialog_rc)(
+                parent_window.as_ref(),
+                "Baseline Restored",
+                &report.summary(),
+            ),
+            Err(crate::backend::ApplyError::NeedsSudoPassword(msg))
+            | Err(crate::backend::ApplyError::Failed(msg)) => (*restore_dialog_rc)(
+                parent_window.as_ref(),
+                "Restore Baseline",
+                &msg,
+            ),
+        }
+    }));
+    let restore_row = create_row("Initial System State", &restore_btn);
+
     links_card.append(&git_row);
     links_card.append(&update_row);
+    links_card.append(&restore_row);
 
     let label_box = GtkBox::new(Orientation::Horizontal, GAP_SMALL);
     label_box.append(&Label::builder().label("Latest Release:").halign(Align::Start).build());

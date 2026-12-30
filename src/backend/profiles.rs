@@ -16,17 +16,14 @@ pub enum Profile {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Default)]
 pub enum GpuMode {
     LowPower,
+    #[default]
     Balanced,
     HighPerformance,
 }
 
-impl Default for GpuMode {
-    fn default() -> Self {
-        Self::Balanced
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CustomConfig {
@@ -76,7 +73,7 @@ impl CustomConfig {
         self.undervolt_mv = self.undervolt_mv.clamp(-50, 0);
         self.dirty_writeback_cs = self.dirty_writeback_cs.clamp(100, 12000);
         if self.max_online_cores > 0 {
-            let floor = cpu_count.min(2).max(1);
+            let floor = cpu_count.clamp(1, 2);
             self.max_online_cores = self.max_online_cores.clamp(floor, cpu_count.max(1));
         }
         self
