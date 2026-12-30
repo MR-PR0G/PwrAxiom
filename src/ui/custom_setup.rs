@@ -34,27 +34,35 @@ fn compact_row(title: &str, widget: &impl IsA<gtk4::Widget>) -> GtkBox {
 
 /// Builds the always-visible, compact 2-column Custom Setup panel embedded directly
 /// beneath the 4 profile buttons (no popup required to tune settings).
-pub fn build_inline_panel<F>(on_apply: F) -> GtkBox
+pub fn build_inline_panel<F>(is_custom_active: bool, on_apply: F) -> (GtkBox, Label)
 where
     F: Fn() + 'static,
 {
     let (caps, initial) = match BackendManager::global().lock() {
         Ok(m) => (m.hardware().probe(), m.custom_config()),
         Err(_) => {
-            return GtkBox::new(Orientation::Vertical, 0);
+            return (GtkBox::new(Orientation::Vertical, 0), Label::new(None));
         }
     };
 
     let panel = GtkBox::new(Orientation::Vertical, 12);
     panel.add_css_class("custom-inline-panel");
+    if is_custom_active {
+        panel.add_css_class("custom-inline-panel-active");
+    }
     panel.set_hexpand(true);
 
-    let header = GtkBox::new(Orientation::Horizontal, 12);
+    let header = GtkBox::new(Orientation::Horizontal, 10);
     let title = Label::builder()
         .label("CUSTOM SETUP")
         .css_classes(["cpu-brand"])
         .halign(Align::Start)
-        .hexpand(true)
+        .build();
+    let active_badge = Label::builder()
+        .label("● ACTIVE")
+        .css_classes(["custom-active-badge"])
+        .halign(Align::Start)
+        .visible(is_custom_active)
         .build();
     let hw_info = Label::builder()
         .label(format!(
@@ -64,8 +72,10 @@ where
         ))
         .css_classes(["auth-sub"])
         .halign(Align::End)
+        .hexpand(true)
         .build();
     header.append(&title);
+    header.append(&active_badge);
     header.append(&hw_info);
     panel.append(&header);
 
@@ -224,7 +234,7 @@ where
         }
     ));
 
-    let apply_btn = Button::with_label("Preview & Apply Custom");
+    let apply_btn = Button::with_label("Apply");
     apply_btn.add_css_class("boost-btn-style");
 
     let govs_owned = caps.available_governors.clone();
@@ -285,5 +295,5 @@ where
     footer.append(&apply_btn);
     panel.append(&footer);
 
-    panel
+    (panel, active_badge)
 }

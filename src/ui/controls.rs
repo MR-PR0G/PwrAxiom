@@ -13,6 +13,7 @@ use crate::ui::custom_setup;
 
 thread_local! {
     static ACTIVE_BUTTON: RefCell<Option<Button>> = const { RefCell::new(None) };
+    static CUSTOM_INDICATOR: RefCell<Option<(Box, Label)>> = const { RefCell::new(None) };
 }
 
 fn open_info_dialog(parent_win: Option<&Window>, title: &str, text: &str) {
@@ -67,13 +68,32 @@ fn open_info_dialog(parent_win: Option<&Window>, title: &str, text: &str) {
     dialog.present();
 }
 
-fn mark_button_active(btn: &Button) {
+fn set_custom_active_visual(active: bool) {
+    CUSTOM_INDICATOR.with(|cell| {
+        if let Some((panel, badge)) = cell.borrow().as_ref() {
+            if active {
+                panel.add_css_class("custom-inline-panel-active");
+                badge.set_visible(true);
+            } else {
+                panel.remove_css_class("custom-inline-panel-active");
+                badge.set_visible(false);
+            }
+        }
+    });
+}
+
+fn mark_profile_active(btn: &Button, profile: Profile) {
     ACTIVE_BUTTON.with(|cell| {
         if let Some(old_btn) = cell.borrow_mut().take() {
             old_btn.remove_css_class("mode-btn-active");
         }
-        btn.add_css_class("mode-btn-active");
-        *cell.borrow_mut() = Some(btn.clone());
+        if profile == Profile::Custom {
+            set_custom_active_visual(true);
+        } else {
+            set_custom_active_visual(false);
+            btn.add_css_class("mode-btn-active");
+            *cell.borrow_mut() = Some(btn.clone());
+        }
     });
 }
 
@@ -373,7 +393,7 @@ fn apply_profile_async(
         clone!(@weak dialog, @weak progress_bar, @weak parent_box, @strong target_btn, @strong root_win_weak => @default-return glib::ControlFlow::Break, move || {
             match rx.try_recv() {
                 Ok(Ok(report)) => {
-                    mark_button_active(&target_btn);
+                    mark_profile_active(&target_btn, target_enum);
                     dialog.close();
                     let parent = root_win_weak.as_ref().and_then(|w| w.upgrade());
                     open_info_dialog(parent.as_ref(), "Profile Applied", &report.summary());
@@ -491,17 +511,20 @@ pub fn create() -> Box {
         dock.append(btn);
     }
 
-    if saved != Profile::Custom {
-        mark_button_active(&dock_btns[profile_index(saved)].0);
-    }
-
     // ---- 2. Always-Visible Inline Custom Setup Panel ----
     let parent_for_custom = main_vbox.clone();
     let custom_marker_btn = Button::new();
-    let custom_panel = custom_setup::build_inline_panel(move || {
+    let (custom_panel, custom_badge) = custom_setup::build_inline_panel(saved == Profile::Custom, move || {
         let (title, desc) = profile_meta(Profile::Custom);
         open_confirm_profile_dialog(&parent_for_custom, &custom_marker_btn, title, desc, Profile::Custom);
     });
+    CUSTOM_INDICATOR.with(|cell| {
+        *cell.borrow_mut() = Some((custom_panel.clone(), custom_badge));
+    });
+
+    if saved != Profile::Custom {
+        mark_profile_active(&dock_btns[profile_index(saved)].0, saved);
+    }
 
     main_vbox.append(&dock);
     main_vbox.append(&custom_panel);
