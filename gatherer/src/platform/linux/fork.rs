@@ -30,16 +30,46 @@ use std::{
     io::{BufReader, Read, Write},
     mem::size_of,
     os::unix::net::UnixStream,
+    time::{Duration, Instant},
 };
 
 use anyhow::{anyhow, Context};
 use nix::{
-    sys::wait::waitpid,
-    unistd::{fork, ForkResult},
+    sys::wait::{waitpid, WaitPidFlag, WaitStatus},
+    unistd::{fork, ForkResult, Pid},
 };
 use serde::{de::DeserializeOwned, Serialize};
 
 use crate::debug;
+
+const CHILD_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
+const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Waits for a forked child up to `timeout` using `WNOHANG`.
+/// If the child does not exit in time, escalates to `SIGKILL` and reaps it
+/// so neither hung children nor zombie processes are ever left behind.
+fn reap_child(child: Pid, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match waitpid(child, Some(WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::StillAlive) => {
+                if Instant::now() >= deadline {
+                    debug!(
+                        "Gatherer::Fork",
+                        "Child {child} timed out; sending SIGKILL and reaping"
+                    );
+                    unsafe {
+                        libc::kill(child.as_raw(), libc::SIGKILL);
+                    }
+                    let _ = waitpid(child, None);
+                    break;
+                }
+                std::thread::sleep(CHILD_POLL_INTERVAL);
+            }
+            Ok(_) | Err(_) => break,
+        }
+    }
+}
 
 pub unsafe fn run_forked<T, F>(f: F) -> anyhow::Result<T>
 where
@@ -47,28 +77,39 @@ where
     F: FnOnce() -> Result<T, String>,
 {
     let (rx, mut tx) = UnixStream::pair()?;
-    rx.set_read_timeout(Some(std::time::Duration::from_secs(1)))?;
-    tx.set_write_timeout(Some(std::time::Duration::from_secs(1)))?;
+    rx.set_read_timeout(Some(Duration::from_secs(2)))?;
+    tx.set_write_timeout(Some(Duration::from_secs(2)))?;
     let mut rx = BufReader::new(rx);
 
     match fork()? {
         ForkResult::Parent { child } => {
             debug!("Gatherer::Fork", "Waiting for message from child");
 
-            let mut size_buf = [0u8; size_of::<usize>()];
-            rx.read_exact(&mut size_buf)?;
-            let size = usize::from_ne_bytes(size_buf);
+            let read_result = (|| -> anyhow::Result<Vec<u8>> {
+                let mut size_buf = [0u8; size_of::<usize>()];
+                rx.read_exact(&mut size_buf)?;
+                let size = usize::from_ne_bytes(size_buf);
 
-            let mut data_buf = vec![0u8; size];
-            rx.read_exact(&mut data_buf)?;
+                let mut data_buf = vec![0u8; size];
+                rx.read_exact(&mut data_buf)?;
+                Ok(data_buf)
+            })();
+
+            // Always reap the child, even when reading from the socket fails or times out.
+            let wait_timeout = if read_result.is_ok() {
+                CHILD_WAIT_TIMEOUT
+            } else {
+                Duration::from_millis(200)
+            };
+            reap_child(child, wait_timeout);
+
+            let data_buf = read_result?;
 
             debug!(
                 "Gatherer::Fork",
                 "Received {} data bytes from child",
                 data_buf.len()
             );
-
-            waitpid(child, None)?;
 
             let data: Result<T, String> = bincode::deserialize(&data_buf)
                 .context("Could not deserialize response from child")?;
@@ -77,12 +118,12 @@ where
         }
         ForkResult::Child => {
             let response = f();
-            debug!("Gatherer::Fork", "Sending response to parent: {response:?}");
 
             let send_result = (|| {
                 let data = bincode::serialize(&response)?;
                 tx.write_all(&data.len().to_ne_bytes())?;
                 tx.write_all(&data)?;
+                let _ = tx.flush();
                 Ok::<_, anyhow::Error>(())
             })();
 
@@ -90,8 +131,10 @@ where
                 Ok(()) => 0,
                 Err(_) => 1,
             };
-            debug!("Gatherer::Fork", "Exiting child with code {exit_code}");
-            std::process::exit(exit_code);
+            // Drop socket without running atexit/libc destructors that can deadlock
+            // on mutexes inherited from GTK/Vulkan/OpenGL threads.
+            drop(tx);
+            libc::_exit(exit_code);
         }
     }
 }
