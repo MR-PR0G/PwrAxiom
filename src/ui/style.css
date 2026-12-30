@@ -3,34 +3,39 @@
 @define-color secondary_color rgba(255, 170, 0, 0.24);
 
 window {
-    background-color: #06080b;
+    background-color: #050608;
     color: #f1f5f9;
 }
 
 window.light-theme {
-    background-color: #edf0f5;
+    background-color: #eef1f6;
     color: #0f172a;
+}
+
+window.light-theme.settings-win {
+    background-color: #eef1f6;
+    border: 1px solid rgba(15, 23, 42, 0.14);
 }
 
 /* ================= UI COMPONENTS ================= */
 .glass-monitor {
-    background-color: #0c0f15;
+    background-color: #090c11;
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 20px;
     padding: 12px 14px;
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.60);
 }
 
 window.light-theme .glass-monitor,
 window.light-theme .mode-dock,
 window.light-theme .custom-inline-panel {
-    background-color: #f8fafc;
+    background-color: #ffffff;
     border: 1px solid rgba(15, 23, 42, 0.12);
-    box-shadow: 0 8px 20px rgba(15, 23, 42, 0.08);
+    box-shadow: 0 8px 20px rgba(15, 23, 42, 0.06);
 }
 
 .cpu-box {
-    background-color: #12161f;
+    background-color: #0e1219;
     border: 1px solid rgba(255, 255, 255, 0.07);
     border-radius: 14px;
     padding: 10px 12px;
@@ -39,22 +44,167 @@ window.light-theme .custom-inline-panel {
 window.light-theme .cpu-box,
 window.light-theme .custom-col-card,
 window.light-theme .gpu-container,
-window.light-theme .theme-section-container {
-    background-color: #eef2f6;
+window.light-theme .theme-section-container,
+window.light-theme .preview-card {
+    background-color: #f4f6fa;
     border: 1px solid rgba(15, 23, 42, 0.10);
+}
+
+window.light-theme .gpu-card,
+window.light-theme .cores-wrapper,
+window.light-theme .mini-core {
+    background-color: #ffffff;
+    border: 1px solid rgba(15, 23, 42, 0.10);
+}
+
+window.light-theme .mem-bar trough,
+window.light-theme .gpu-bar trough,
+window.light-theme scale trough {
+    background-color: rgba(15, 23, 42, 0.14);
+}
+
+window.light-theme .gpu-bar-text {
+    color: #0f172a;
+    text-shadow: none;
+}
+
+window.light-theme .auth-title,
+window.light-theme .cpu-brand {
+    color: #b45309;
 }
 
 window.light-theme .dash-value-small,
 window.light-theme .mini-core-val,
 window.light-theme .gpu-stat-val,
 window.light-theme .custom-row-title,
+window.light-theme .preview-key,
+window.light-theme .auth-desc,
 window.light-theme .mode-btn {
     color: #0f172a;
 }
 
+window.light-theme .mini-core-lbl {
+    color: #b45309;
+}
+
+window.light-theme headerbar {
+    background-color: #e2e8f0;
+    color: #0f172a;
+    border-bottom: 1px solid rgba(15, 23, 42, 0.10);
+}
+
+window.light-theme .auth-sub,
+window.light-theme .dash-title,
+window.light-theme .gpu-stat-lbl,
+window.light-theme .powered-by-btn {
+    color: #475569;
+}
+
+window.light-theme .git-btn {
+    background-color: #e2e8f0;
+    color: #0f172a;
+    border: 1px solid rgba(15, 23, 42, 0.16);
+}
+
+window.light-theme .git-btn:hover {
+    background-color: #cbd5e1;
+    border-color: @primary_color;
+    color: #0f172a;
+}
+
+window.light-theme dropdown > button {
+    background-color: #e2e8f0;
+    color: #0f172a;
+    border: 1px solid rgba(15, 23, 42, 0.18);
+}
+
 window.light-theme .mode-btn {
-    background: linear-gradient(180deg, #ffffff 0%, #e2e8f0 100%);
+    background: linear-gradient(180deg, #ffffff 0%, #e5eaf1 100%);
     border-color: rgba(15, 23, 42, 0.14);
+    box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
+}
+
+window.light-theme .mode-btn-active {
+    background: linear-gradient(180deg, alpha(@primary_color, 0.28) 0%, alpha(@primary_color, 0.14) 100%);
+    border: 1.5px solid @primary_color;
+    color: #0f172a;
+}
+
+.color-strip-scroll scrollbar,
+.hidden-scroll scrollbar {
+    opacity: 0;
+    min-height: 0;
+    min-width: 0;
+}
+
+.scroll-fade-bottom {
+    background-image: linear-gradient(180deg, rgba(9, 12, 17, 0) 0%, #090c11 100%);
+}
+
+window.light-theme .scroll-fade-bottom {
+    background-image: linear-gradient(180deg, rgba(255, 255, 255, 0) 0%, #ffffff 100%);
+}
+
+.expander-header {
+    font-size: 11px;
+    font-weight: 800;
+    color: @primary_color;
+    letter-spacing: 0.9px;
+}
+
+.expander-header > title > label {
+    font-weight: 800;
+    font-size: 11px;
+}
+
+.power-battery-card {
+    background-color: #0e1219;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 12px;
+    padding: 8px 12px;
+}
+
+window.light-theme .power-battery-card {
+    background-color: #f4f6fa;
+    border: 1px solid rgba(15, 23, 42, 0.10);
+}
+
+.boost-pct-badge {
+    font-size: 22px;
+    font-weight: 800;
+    color: @primary_color;
+}
+
+.custom-collapse-btn {
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    box-shadow: none;
+    padding: 2px 6px;
+    min-height: 22px;
+    color: #94a3b8;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+.custom-collapse-btn:hover {
+    color: @primary_color;
+}
+
+.danger-btn {
+    background-image: none;
+    background-color: #dc2626;
+    color: #ffffff;
+    font-weight: 700;
+    border: 1px solid #ef4444;
+    border-radius: 8px;
+    padding: 8px 18px;
+    transition: background-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.danger-btn:hover {
+    background-color: #ef4444;
+    box-shadow: 0 0 14px rgba(239, 68, 68, 0.45);
 }
 
 .cpu-brand {
@@ -92,9 +242,9 @@ window.light-theme .mode-btn {
 .mini-core {
     background-color: rgba(255, 255, 255, 0.03);
     border: 1px solid @secondary_color;
-    border-radius: 8px;
-    padding: 6px 10px;
-    transition: opacity 0.3s ease, background-color 0.3s ease;
+    border-radius: 7px;
+    padding: 4px 7px;
+    transition: opacity 0.2s ease, background-color 0.2s ease;
 }
 
 .core-offline {
@@ -104,17 +254,16 @@ window.light-theme .mode-btn {
 }
 
 .mini-core-lbl {
-    font-size: 11px;
+    font-size: 10px;
     color: @primary_color;
     font-weight: bold;
-    margin-right: 4px;
+    margin-right: 2px;
 }
 
 .mini-core-val {
-    font-size: 12px;
+    font-size: 10.5px;
     color: #ffffff;
     font-weight: bold;
-    margin-right: 6px;
 }
 
 .mem-bar trough {
@@ -124,25 +273,26 @@ window.light-theme .mode-btn {
 }
 
 .mem-bar progress {
+    background-image: none;
     background-color: @primary_color;
+    border: none;
     border-radius: 6px;
     min-height: 10px;
 }
 
 .gpu-container {
-    background-color: rgba(0,0,0,0.18);
-    border: 1px solid @secondary_color;
-    border-radius: 24px;
-    padding: 12px;
-    min-width: 270px;
+    background-color: #0e1219;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 14px;
+    padding: 8px;
 }
 
 .gpu-card {
-    background-color: rgba(25,25,25,0.45);
-    border: 1px solid rgba(255,255,255,0.06);
-    border-radius: 16px;
-    padding: 8px;
-    min-width: 110px;
+    background-color: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 12px;
+    padding: 6px 8px;
+    min-width: 105px;
 }
 
 .gpu-text-box {
@@ -162,8 +312,8 @@ window.light-theme .mode-btn {
 }
 
 .gpu-bar-overlay {
-    min-height: 98px;
-    margin: 5px;
+    min-height: 110px;
+    margin: 4px;
 }
 
 .gpu-bar {
@@ -172,14 +322,28 @@ window.light-theme .mode-btn {
 
 .gpu-bar trough {
     min-width: 40px;
+    background-image: none;
     background-color: rgba(255,255,255,0.08);
+    border: none;
     border-radius: 12px;
 }
 
 .gpu-bar progress {
     min-width: 40px;
+    min-height: 0;
+    background-image: none;
     background-color: @primary_color;
+    border: none;
     border-radius: 12px;
+}
+
+.gpu-bar.gpu-bar-zero progress {
+    opacity: 0;
+    background-image: none;
+    background-color: transparent;
+    min-height: 0;
+    padding: 0;
+    margin: 0;
 }
 
 .gpu-bar-text {
@@ -260,11 +424,11 @@ window.light-theme .mode-btn {
 
 /* ================= MINIMAL FAST 4-MODE DOCK (ZERO-LAG NATIVE CSS) ================= */
 .mode-dock {
-    background-color: #0c0f15;
+    background-color: #090c11;
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 16px;
     padding: 7px;
-    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.50);
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.55);
 }
 
 .mode-btn {
@@ -306,18 +470,25 @@ window.light-theme .mode-btn {
 }
 
 .custom-inline-panel {
-    background-color: #0c0f15;
+    background-color: #090c11;
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 16px;
     padding: 10px 14px;
-    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.50);
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.55);
 }
 
 .custom-col-card {
-    background-color: #12161f;
+    background-color: #0e1219;
     border: 1px solid rgba(255, 255, 255, 0.06);
     border-radius: 12px;
     padding: 8px 12px;
+}
+
+.icon-btn-compact {
+    min-width: 30px;
+    min-height: 30px;
+    padding: 4px 6px;
+    border-radius: 9px;
 }
 
 .tool-ok {

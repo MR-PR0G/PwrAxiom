@@ -37,6 +37,9 @@ pub struct HardwareCapabilities {
     pub has_iw: bool,
     pub cpu_min_freq_khz: Option<u64>,
     pub cpu_max_freq_khz: Option<u64>,
+    pub has_charge_limit: bool,
+    pub has_intel_epb: bool,
+    pub available_io_schedulers: Vec<String>,
 }
 
 pub struct HardwareManager;
@@ -118,6 +121,9 @@ impl HardwareManager {
             has_iw: command_exists("iw"),
             cpu_min_freq_khz,
             cpu_max_freq_khz,
+            has_charge_limit: has_charge_limit(),
+            has_intel_epb: has_intel_epb(),
+            available_io_schedulers: find_io_schedulers(),
         }
     }
 
@@ -295,6 +301,44 @@ fn has_amd_gpu_dpm() -> bool {
             .any(|e| e.path().join("device/power_dpm_force_performance_level").exists());
     }
     false
+}
+
+fn has_charge_limit() -> bool {
+    if let Ok(entries) = fs::read_dir("/sys/class/power_supply") {
+        return entries.flatten().any(|e| {
+            e.file_name().to_string_lossy().starts_with("BAT")
+                && e.path().join("charge_control_end_threshold").exists()
+        });
+    }
+    false
+}
+
+fn has_intel_epb() -> bool {
+    Path::new("/sys/devices/system/cpu/cpu0/cpufreq/energy_perf_bias").exists()
+        || Path::new("/sys/devices/system/cpu/cpu0/power/energy_perf_bias").exists()
+}
+
+fn find_io_schedulers() -> Vec<String> {
+    if let Ok(entries) = fs::read_dir("/sys/block") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str.starts_with("loop") || name_str.starts_with("ram") {
+                continue;
+            }
+            let sched_path = entry.path().join("queue/scheduler");
+            if let Ok(raw) = fs::read_to_string(&sched_path) {
+                let raw = raw.trim();
+                if raw.contains('[') && raw.contains(']') {
+                    let parsed = parse_aspm_policies(raw);
+                    if !parsed.is_empty() {
+                        return parsed;
+                    }
+                }
+            }
+        }
+    }
+    Vec::new()
 }
 
 fn command_exists(name: &str) -> bool {

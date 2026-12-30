@@ -44,6 +44,30 @@ pub struct CustomConfig {
     pub wifi_power_save: bool,
     pub dirty_writeback_cs: u32,
     pub nmi_watchdog: bool,
+    /// VM swappiness (1..=100; lower favors RAM responsiveness, higher favors saving RAM).
+    #[serde(default = "default_swappiness")]
+    pub swappiness: u8,
+    /// Minimum CPU frequency percentage (10..=100).
+    #[serde(default = "default_min_freq_pct")]
+    pub min_freq_pct: u8,
+    #[serde(default)]
+    pub rapl_pl1_w: Option<u32>,
+    #[serde(default)]
+    pub nvidia_pl_w: Option<u32>,
+    #[serde(default)]
+    pub battery_charge_limit_pct: Option<u8>,
+    #[serde(default)]
+    pub intel_epb: Option<u8>,
+    #[serde(default)]
+    pub io_scheduler: Option<String>,
+}
+
+fn default_swappiness() -> u8 {
+    60
+}
+
+fn default_min_freq_pct() -> u8 {
+    20
 }
 
 impl Default for CustomConfig {
@@ -63,6 +87,13 @@ impl Default for CustomConfig {
             wifi_power_save: false,
             dirty_writeback_cs: 1500,
             nmi_watchdog: true,
+            swappiness: 60,
+            min_freq_pct: 20,
+            rapl_pl1_w: None,
+            nvidia_pl_w: None,
+            battery_charge_limit_pct: None,
+            intel_epb: None,
+            io_scheduler: None,
         }
     }
 }
@@ -70,8 +101,12 @@ impl Default for CustomConfig {
 impl CustomConfig {
     pub fn clamped(mut self, cpu_count: usize) -> Self {
         self.max_freq_pct = self.max_freq_pct.clamp(35, 100);
+        self.min_freq_pct = self.min_freq_pct.clamp(10, self.max_freq_pct);
+        self.swappiness = self.swappiness.clamp(1, 100);
         self.undervolt_mv = self.undervolt_mv.clamp(-50, 0);
         self.dirty_writeback_cs = self.dirty_writeback_cs.clamp(100, 12000);
+        self.battery_charge_limit_pct = self.battery_charge_limit_pct.map(|v| v.clamp(50, 100));
+        self.intel_epb = self.intel_epb.map(|v| v.min(15));
         if self.max_online_cores > 0 {
             let floor = cpu_count.clamp(1, 2);
             self.max_online_cores = self.max_online_cores.clamp(floor, cpu_count.max(1));
@@ -220,6 +255,7 @@ impl ProfileRegistry {
 
         // Save baseline snapshot once before the first tuning operation.
         let _ = crate::backend::snapshot::ensure_saved();
+        crate::backend::snapshot::save_previous();
 
         // 1. Daemon-first integration (skip for Custom so user's explicit settings win).
         let mut daemon_applied = false;
@@ -391,11 +427,16 @@ fn build_profile_steps(
     // Derive unified targets for all 5 profiles.
     let (target_freq_pct, target_turbo, target_cores, target_gpu, target_sata, target_usb, target_audio, target_wifi, target_wb, target_nmi) =
         match profile {
-            // Laptop-grade aggressive Ultra Save: dramatic battery savings while keeping display & input alive.
+            // Laptop-grade aggressive Ultra Save: dramatic battery savings, half cores offline safely,
+            // deep C-states, Turbo off, iGPU/ASPM/SATA/USB/Audio/Wi-Fi saving while keeping display & input alive.
             Profile::UltraSave => (
                 45u8,
                 false,
-                0usize, // deep C-states handle idle cores safely without hotplug crashes
+                if caps.cpu_count >= 4 {
+                    (caps.cpu_count / 2).max(2)
+                } else {
+                    0usize
+                },
                 GpuMode::LowPower,
                 "min_power",
                 true,
@@ -454,8 +495,10 @@ fn build_profile_steps(
             ),
         };
 
-    // 1. CPU Core lifecycle (keep all online unless Custom Setup explicitly caps them safely).
-    if caps.cpu_count > 1 && (!daemon_applied || profile == Profile::Custom) {
+    // 1. CPU Core lifecycle (keep all online unless Custom Setup or UltraSave caps them safely).
+    if caps.cpu_count > 1
+        && (!daemon_applied || profile == Profile::Custom || profile == Profile::UltraSave)
+    {
         if target_cores == 0 || target_cores >= caps.cpu_count {
             steps.push(Step {
                 label: format!("CPU cores online → all ({})", caps.cpu_count),
@@ -675,18 +718,31 @@ fn build_profile_steps(
         });
     }
     if let (Some(min_w), Some(max_w)) = (caps.nvidia_min_w, caps.nvidia_max_w) {
-        let target_w = match target_gpu {
-            GpuMode::LowPower => {
-                if profile == Profile::UltraSave {
-                    min_w
-                } else {
-                    min_w + ((max_w.saturating_sub(min_w)) * 40) / 100
+        let target_w = if profile == Profile::Custom {
+            if let Some(w) = custom.nvidia_pl_w {
+                w.clamp(min_w, max_w)
+            } else {
+                match target_gpu {
+                    GpuMode::LowPower => min_w + ((max_w.saturating_sub(min_w)) * 40) / 100,
+                    GpuMode::Balanced => min_w + ((max_w.saturating_sub(min_w)) * 75) / 100,
+                    GpuMode::HighPerformance => max_w,
                 }
+                .clamp(min_w, max_w)
             }
-            GpuMode::Balanced => min_w + ((max_w.saturating_sub(min_w)) * 75) / 100,
-            GpuMode::HighPerformance => max_w,
-        }
-        .clamp(min_w, max_w);
+        } else {
+            match target_gpu {
+                GpuMode::LowPower => {
+                    if profile == Profile::UltraSave {
+                        min_w
+                    } else {
+                        min_w + ((max_w.saturating_sub(min_w)) * 40) / 100
+                    }
+                }
+                GpuMode::Balanced => min_w + ((max_w.saturating_sub(min_w)) * 75) / 100,
+                GpuMode::HighPerformance => max_w,
+            }
+            .clamp(min_w, max_w)
+        };
         steps.push(Step {
             label: format!("NVIDIA power limit → {} W", target_w),
             subsystem: "NVIDIA Power Limit".to_string(),
@@ -696,14 +752,22 @@ fn build_profile_steps(
         });
     }
     if let Some(max_w) = caps.rapl_pl1_max_w {
-        let pct = match profile {
-            Profile::UltraSave => 45,
-            Profile::Save => 70,
-            Profile::Balanced => 100,
-            Profile::Performance => 100,
-            Profile::Custom => target_freq_pct as u32,
+        let target_w = if profile == Profile::Custom {
+            if let Some(w) = custom.rapl_pl1_w {
+                w.clamp(5, max_w)
+            } else {
+                ((max_w * target_freq_pct as u32) / 100).clamp(5, max_w)
+            }
+        } else {
+            let pct = match profile {
+                Profile::UltraSave => 45,
+                Profile::Save => 70,
+                Profile::Balanced => 100,
+                Profile::Performance => 100,
+                Profile::Custom => target_freq_pct as u32,
+            };
+            ((max_w * pct) / 100).clamp(5, max_w)
         };
-        let target_w = ((max_w * pct) / 100).clamp(5, max_w);
         let target_uw = target_w as u64 * 1_000_000;
         steps.push(Step {
             label: format!("Intel RAPL PL1 → {} W", target_w),
@@ -825,6 +889,76 @@ fn build_profile_steps(
         });
     }
 
+    // 14. Custom VM swappiness & min_perf_pct (when Custom profile is applied).
+    if profile == Profile::Custom {
+        steps.push(Step {
+            label: format!("VM swappiness → {}", custom.swappiness),
+            subsystem: "VM Swappiness".to_string(),
+            current: read_sys("/proc/sys/vm/swappiness"),
+            target: format!("{}", custom.swappiness),
+            command: format!("echo {} > /proc/sys/vm/swappiness", custom.swappiness),
+        });
+        if std::path::Path::new("/sys/devices/system/cpu/intel_pstate/min_perf_pct").exists() {
+            steps.push(Step {
+                label: format!("CPU min perf floor → {}%", custom.min_freq_pct),
+                subsystem: "CPU Min Freq".to_string(),
+                current: format!(
+                    "{}%",
+                    read_sys("/sys/devices/system/cpu/intel_pstate/min_perf_pct")
+                ),
+                target: format!("{}%", custom.min_freq_pct),
+                command: format!(
+                    "echo {} > /sys/devices/system/cpu/intel_pstate/min_perf_pct",
+                    custom.min_freq_pct
+                ),
+            });
+        }
+        if caps.has_charge_limit {
+            if let Some(limit) = custom.battery_charge_limit_pct {
+                steps.push(Step {
+                    label: format!("Battery charge limit → {}%", limit),
+                    subsystem: "Battery Charge Limit".to_string(),
+                    current: "auto".to_string(),
+                    target: format!("{}%", limit),
+                    command: format!(
+                        "for f in /sys/class/power_supply/BAT*/charge_control_end_threshold; do [ -w \"$f\" ] && echo {} > \"$f\" || true; done; true",
+                        limit
+                    ),
+                });
+            }
+        }
+        if caps.has_intel_epb {
+            if let Some(epb) = custom.intel_epb {
+                steps.push(Step {
+                    label: format!("Intel EPB → {}", epb),
+                    subsystem: "Intel EPB".to_string(),
+                    current: read_sys("/sys/devices/system/cpu/cpu0/power/energy_perf_bias"),
+                    target: epb.to_string(),
+                    command: format!(
+                        "for f in /sys/devices/system/cpu/cpu*/power/energy_perf_bias; do [ -w \"$f\" ] && echo {} > \"$f\" || true; done; true",
+                        epb
+                    ),
+                });
+            }
+        }
+        if let Some(sched) = custom
+            .io_scheduler
+            .as_deref()
+            .filter(|s| caps.available_io_schedulers.iter().any(|a| a == s))
+        {
+            steps.push(Step {
+                label: format!("I/O scheduler → {}", sched),
+                subsystem: "I/O Scheduler".to_string(),
+                current: "auto".to_string(),
+                target: sched.to_string(),
+                command: format!(
+                    "for f in /sys/block/sd*/queue/scheduler /sys/block/nvme*/queue/scheduler; do [ -w \"$f\" ] && echo {} > \"$f\" || true; done; true",
+                    sched
+                ),
+            });
+        }
+    }
+
     (steps, report)
 }
 
@@ -864,7 +998,7 @@ mod tests {
     }
 
     #[test]
-    fn ultrasave_aggressively_caps_cpu_and_igpu_without_core_hotplug() {
+    fn ultrasave_aggressively_caps_cpu_igpu_and_halves_cores() {
         let (steps, _report) = build_profile_steps(
             Profile::UltraSave,
             &mock_intel_caps(),
@@ -875,7 +1009,13 @@ mod tests {
         assert!(steps.iter().any(|s| s.label == "Intel Turbo Boost → disabled"));
         assert!(steps.iter().any(|s| s.label == "PCIe ASPM → powersupersave"));
         assert!(steps.iter().any(|s| s.label.contains("Intel iGPU max freq")));
-        assert!(!steps.iter().any(|s| s.command.contains("echo 0 > /sys/devices/system/cpu/cpu")));
+        assert!(steps.iter().any(|s| s.label == "CPU cores online → 6/12"));
+        assert!(steps
+            .iter()
+            .any(|s| s.command.contains("echo 0 > /sys/devices/system/cpu/cpu6/online")));
+        assert!(!steps
+            .iter()
+            .any(|s| s.command.contains("echo 0 > /sys/devices/system/cpu/cpu0/online")));
     }
 
     #[test]

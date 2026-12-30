@@ -79,62 +79,44 @@ impl BoostReport {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct TopProcess {
-    pub pid: u32,
-    pub name: String,
-    pub rss_mb: f64,
-}
-
-impl TopProcess {
-    /// Returns the top `limit` processes by resident memory (RSS) read from `/proc`.
-    pub fn list_top(limit: usize) -> Vec<Self> {
-        let mut procs = Vec::new();
-        if let Ok(entries) = fs::read_dir("/proc") {
-            for entry in entries.flatten() {
-                let file_name = entry.file_name();
-                let Some(pid_str) = file_name.to_str() else {
-                    continue;
-                };
-                let Ok(pid) = pid_str.parse::<u32>() else {
-                    continue;
-                };
-                let status_path = entry.path().join("status");
-                let Ok(content) = fs::read_to_string(status_path) else {
-                    continue;
-                };
-                let mut name = String::new();
-                let mut rss_kb: f64 = 0.0;
-                for line in content.lines() {
-                    if let Some(v) = line.strip_prefix("Name:") {
-                        name = v.trim().to_string();
-                    } else if let Some(v) = line.strip_prefix("VmRSS:") {
-                        if let Some(num) = v.split_whitespace().next() {
-                            rss_kb = num.parse::<f64>().unwrap_or(0.0);
-                        }
-                    }
-                }
-                if !name.is_empty() && rss_kb > 1024.0 {
-                    procs.push(Self {
-                        pid,
-                        name,
-                        rss_mb: rss_kb / 1024.0,
-                    });
-                }
-            }
-        }
-        procs.sort_by(|a, b| b.rss_mb.partial_cmp(&a.rss_mb).unwrap_or(std::cmp::Ordering::Equal));
-        procs.truncate(limit);
-        procs
-    }
-}
-
-/// Performs a safe, deep, non-destructive memory optimization:
+/// Performs Stage 1: safe, non-destructive memory cleanup:
 /// flushes dirty pages (`sync`), drops pagecache/dentries/inodes (`drop_caches=3`),
 /// and compacts fragmented pages (`compact_memory=1`).
 pub fn run_safe_boost(sudo_password: Option<&str>) -> Result<BoostReport, ExecError> {
     let before = MemoryStats::read();
     let script = "sync && echo 3 > /proc/sys/vm/drop_caches && if [ -w /proc/sys/vm/compact_memory ]; then echo 1 > /proc/sys/vm/compact_memory; fi; true";
+
+    match sudo_password {
+        Some(pwd) => {
+            execute_with_sudo(pwd, script)?;
+        }
+        None => {
+            execute_privileged(script)?;
+        }
+    }
+
+    let after = MemoryStats::read();
+    Ok(BoostReport {
+        before_used_mb: before.used_mb(),
+        after_used_mb: after.used_mb(),
+        before_cache_mb: before.estimated_reclaimable_mb(),
+        after_cache_mb: after.estimated_reclaimable_mb(),
+    })
+}
+
+/// Performs Stage 2 (Aggressive / Deep Clean):
+/// drops caches, compacts memory, shrinks slab/page cache via `drop_caches=3` twice,
+/// and safely flushes swap only when enough free RAM exists so the system cannot OOM.
+pub fn run_deep_boost(sudo_password: Option<&str>) -> Result<BoostReport, ExecError> {
+    let before = MemoryStats::read();
+    let swap_used_mb = (before.swap_total_mb - before.swap_free_mb).max(0.0);
+    let can_flush_swap = swap_used_mb > 1.0 && before.available_mb > swap_used_mb * 1.3;
+
+    let script = if can_flush_swap {
+        "sync && echo 3 > /proc/sys/vm/drop_caches && ( [ -w /proc/sys/vm/compact_memory ] && echo 1 > /proc/sys/vm/compact_memory || true ) && swapoff -a && swapon -a && echo 3 > /proc/sys/vm/drop_caches; true"
+    } else {
+        "sync && echo 3 > /proc/sys/vm/drop_caches && ( [ -w /proc/sys/vm/compact_memory ] && echo 1 > /proc/sys/vm/compact_memory || true ) && sleep 0.3 && echo 3 > /proc/sys/vm/drop_caches; true"
+    };
 
     match sudo_password {
         Some(pwd) => {

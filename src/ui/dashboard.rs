@@ -4,7 +4,7 @@ use gtk4::{
     Align, Box as GtkBox, Button, CenterBox, FlowBox, Label, Orientation, PolicyType, ProgressBar,
     ScrolledWindow, SelectionMode, Window,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::mpsc;
@@ -531,8 +531,11 @@ struct DashboardWidgets {
     cpu_pwr_lbl: Label,
 
     system_pwr_lbl: Label,
+    avg_pwr_lbl: Label,
     system_temp_lbl: Label,
+    fan_rpm_lbl: Label,
     battery_lbl: Label,
+    telemetry_top_row: GtkBox,
     mem_bar: ProgressBar,
     mem_lbl: Label,
 
@@ -540,6 +543,28 @@ struct DashboardWidgets {
     gpu_views: RefCell<Vec<GpuViews>>,
     gpu_container: GtkBox,
     flow_box: FlowBox,
+
+    has_first_snapshot: Cell<bool>,
+    main_box: CenterBox,
+    loading_box: GtkBox,
+    last_cpu_brand: RefCell<String>,
+}
+
+/// Smooth analog thermal gradient: White (#f1f5f9) <= 50°C -> Amber (#ffaa00) at 72°C -> Red (#ef4444) >= 90°C.
+fn thermal_hex(temp_c: f64) -> String {
+    fn lerp(a: u8, b: u8, t: f64) -> u8 {
+        (a as f64 + (b as f64 - a as f64) * t.clamp(0.0, 1.0)).round() as u8
+    }
+    let (r, g, b) = if temp_c <= 50.0 {
+        (241, 245, 249)
+    } else if temp_c <= 72.0 {
+        let t = (temp_c - 50.0) / 22.0;
+        (lerp(241, 255, t), lerp(245, 170, t), lerp(249, 0, t))
+    } else {
+        let t = (temp_c - 72.0) / 18.0;
+        (lerp(255, 239, t), lerp(170, 68, t), lerp(0, 68, t))
+    };
+    format!("#{:02x}{:02x}{:02x}", r, g, b)
 }
 
 fn open_memory_boost_dialog(parent_win: Option<&Window>) {
@@ -548,8 +573,8 @@ fn open_memory_boost_dialog(parent_win: Option<&Window>) {
     let dialog = Window::builder()
         .title("Memory Optimizer")
         .modal(true)
-        .default_width(480)
-        .default_height(460)
+        .default_width(460)
+        .default_height(380)
         .resizable(false)
         .build();
     dialog.add_css_class("settings-win");
@@ -613,28 +638,58 @@ fn open_memory_boost_dialog(parent_win: Option<&Window>) {
         card.append(&row);
     }
 
+    let pct_badge = Label::builder()
+        .label("")
+        .css_classes(["boost-pct-badge"])
+        .halign(Align::Center)
+        .visible(false)
+        .build();
+
+    let result_lbl = Label::builder()
+        .label("")
+        .css_classes(["auth-sub"])
+        .wrap(true)
+        .justify(gtk4::Justification::Center)
+        .halign(Align::Center)
+        .visible(false)
+        .build();
+
     let pwd_entry = gtk4::PasswordEntry::builder()
-        .placeholder_text("Optional: one-time sudo password (if no Polkit agent)")
+        .placeholder_text("Admin password (optional)")
         .css_classes(["auth-entry"])
         .hexpand(true)
         .build();
     pwd_entry.set_alignment(0.5);
 
-    let btn_row = GtkBox::new(Orientation::Horizontal, 12);
+    let btn_row = GtkBox::new(Orientation::Horizontal, 10);
     btn_row.set_halign(Align::Center);
+    let run_btn = Button::with_label("Safe Clean");
+    run_btn.add_css_class("boost-btn-style");
+    let done_btn = Button::with_label("Done");
+    done_btn.add_css_class("boost-btn-style");
+    done_btn.set_visible(false);
+    let deep_btn = Button::with_label("Deep Clean (Stage 2)");
+    deep_btn.set_css_classes(&["danger-btn"]);
+    deep_btn.set_tooltip_text(Some(
+        "Drops caches twice, compacts memory, and safely flushes swap if enough free RAM exists. May briefly pause active apps.",
+    ));
+    deep_btn.set_visible(false);
+
+    done_btn.connect_clicked(clone!(@weak dialog => move |_| dialog.close()));
+
     let cancel_btn = Button::with_label("Close");
     cancel_btn.add_css_class("git-btn");
-    let run_btn = Button::with_label("Clean Cache Safely");
-    run_btn.add_css_class("boost-btn-style");
-
     cancel_btn.connect_clicked(clone!(@weak dialog => move |_| dialog.close()));
 
     let parent_weak = parent_win.map(|w| w.downgrade());
-    run_btn.connect_clicked(clone!(@weak dialog, @weak pwd_entry, @weak run_btn => move |_| {
+    let done_btn_stage2 = done_btn.clone();
+    let parent_weak2 = parent_weak.clone();
+    let total_ram_mb = stats.total_mb.max(1.0);
+
+    run_btn.connect_clicked(clone!(@weak dialog, @weak pwd_entry, @weak run_btn, @weak cancel_btn, @weak done_btn, @weak pct_badge, @weak result_lbl, @weak deep_btn => move |_| {
         run_btn.set_sensitive(false);
         run_btn.set_label("Cleaning...");
         let pwd = pwd_entry.text().to_string();
-        pwd_entry.set_text("");
         let pwd_opt = if pwd.is_empty() { None } else { Some(pwd) };
 
         let (tx, rx) = mpsc::channel();
@@ -647,17 +702,28 @@ fn open_memory_boost_dialog(parent_win: Option<&Window>) {
         let p_weak = parent_weak.clone();
         glib::timeout_add_local(
             Duration::from_millis(120),
-            clone!(@weak dialog, @weak run_btn => @default-return glib::ControlFlow::Break, move || {
+            clone!(@weak run_btn, @weak cancel_btn, @weak done_btn, @weak pct_badge, @weak result_lbl, @weak deep_btn => @default-return glib::ControlFlow::Break, move || {
                 match rx.try_recv() {
                     Ok(Ok(report)) => {
-                        dialog.close();
-                        let p = p_weak.as_ref().and_then(|w| w.upgrade());
-                        open_generic_info_dialog(p.as_ref(), "Memory Boost Complete", &report.summary());
+                        let pct = (report.freed_cache_mb() / total_ram_mb) * 100.0;
+                        run_btn.set_visible(false);
+                        cancel_btn.set_visible(false);
+                        done_btn.set_visible(true);
+                        deep_btn.set_visible(true);
+                        pct_badge.set_label(&format!("−{:.1}%", pct));
+                        pct_badge.set_visible(true);
+                        result_lbl.set_label(&format!(
+                            "Freed {:.0} MB cache • Active: {:.0} → {:.0} MB",
+                            report.freed_cache_mb(),
+                            report.before_used_mb,
+                            report.after_used_mb,
+                        ));
+                        result_lbl.set_visible(true);
                         glib::ControlFlow::Break
                     }
                     Ok(Err(err)) => {
                         run_btn.set_sensitive(true);
-                        run_btn.set_label("Clean Cache Safely");
+                        run_btn.set_label("Safe Clean");
                         let p = p_weak.as_ref().and_then(|w| w.upgrade());
                         open_generic_info_dialog(p.as_ref(), "Memory Boost Error", &err.message());
                         glib::ControlFlow::Break
@@ -665,7 +731,61 @@ fn open_memory_boost_dialog(parent_win: Option<&Window>) {
                     Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
                     Err(mpsc::TryRecvError::Disconnected) => {
                         run_btn.set_sensitive(true);
-                        run_btn.set_label("Clean Cache Safely");
+                        run_btn.set_label("Safe Clean");
+                        glib::ControlFlow::Break
+                    }
+                }
+            }),
+        );
+    }));
+
+    deep_btn.connect_clicked(clone!(@weak dialog, @weak pwd_entry, @weak deep_btn, @weak done_btn_stage2, @weak pct_badge, @weak result_lbl => move |_| {
+        deep_btn.set_sensitive(false);
+        deep_btn.set_label("Deep Cleaning...");
+        done_btn_stage2.set_sensitive(false);
+        let pwd = pwd_entry.text().to_string();
+        pwd_entry.set_text("");
+        let pwd_opt = if pwd.is_empty() { None } else { Some(pwd) };
+
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let res = crate::backend::memory::run_deep_boost(pwd_opt.as_deref());
+            drop(pwd_opt);
+            let _ = tx.send(res);
+        });
+
+        let p_weak = parent_weak2.clone();
+        glib::timeout_add_local(
+            Duration::from_millis(120),
+            clone!(@weak deep_btn, @weak done_btn_stage2, @weak pct_badge, @weak result_lbl => @default-return glib::ControlFlow::Break, move || {
+                match rx.try_recv() {
+                    Ok(Ok(report)) => {
+                        let pct = (report.freed_cache_mb() / total_ram_mb) * 100.0;
+                        deep_btn.set_visible(false);
+                        done_btn_stage2.set_sensitive(true);
+                        pct_badge.set_label(&format!("−{:.1}%", pct));
+                        pct_badge.set_visible(true);
+                        result_lbl.set_label(&format!(
+                            "Deep Clean done — Freed {:.0} MB cache • Active: {:.0} → {:.0} MB",
+                            report.freed_cache_mb(),
+                            report.before_used_mb,
+                            report.after_used_mb,
+                        ));
+                        glib::ControlFlow::Break
+                    }
+                    Ok(Err(err)) => {
+                        deep_btn.set_sensitive(true);
+                        deep_btn.set_label("Deep Clean (Stage 2)");
+                        done_btn_stage2.set_sensitive(true);
+                        let p = p_weak.as_ref().and_then(|w| w.upgrade());
+                        open_generic_info_dialog(p.as_ref(), "Deep Clean Error", &err.message());
+                        glib::ControlFlow::Break
+                    }
+                    Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        deep_btn.set_sensitive(true);
+                        deep_btn.set_label("Deep Clean (Stage 2)");
+                        done_btn_stage2.set_sensitive(true);
                         glib::ControlFlow::Break
                     }
                 }
@@ -674,41 +794,15 @@ fn open_memory_boost_dialog(parent_win: Option<&Window>) {
     }));
 
     btn_row.append(&cancel_btn);
+    btn_row.append(&deep_btn);
     btn_row.append(&run_btn);
-
-    let top_card = GtkBox::new(Orientation::Vertical, 4);
-    top_card.add_css_class("preview-card");
-    top_card.append(
-        &Label::builder()
-            .label("TOP MEMORY PROCESSES")
-            .css_classes(["cpu-brand"])
-            .halign(Align::Start)
-            .build(),
-    );
-    for p in crate::backend::memory::TopProcess::list_top(5) {
-        let row = GtkBox::new(Orientation::Horizontal, 8);
-        row.append(
-            &Label::builder()
-                .label(format!("{} ({})", p.name, p.pid))
-                .css_classes(["preview-key"])
-                .halign(Align::Start)
-                .hexpand(true)
-                .build(),
-        );
-        row.append(
-            &Label::builder()
-                .label(format!("{:.0} MB", p.rss_mb))
-                .css_classes(["preview-val"])
-                .halign(Align::End)
-                .build(),
-        );
-        top_card.append(&row);
-    }
+    btn_row.append(&done_btn);
 
     vbox.append(&title);
     vbox.append(&desc);
     vbox.append(&card);
-    vbox.append(&top_card);
+    vbox.append(&pct_badge);
+    vbox.append(&result_lbl);
     vbox.append(&pwd_entry);
     vbox.append(&btn_row);
     dialog.set_child(Some(&vbox));
@@ -760,8 +854,8 @@ fn open_generic_info_dialog(parent_win: Option<&Window>, title: &str, text: &str
 }
 
 fn build_cpu_panel() -> (GtkBox, Label, Label, Label, Label, FlowBox) {
-    let left_section = GtkBox::new(Orientation::Vertical, 5);
-    left_section.set_size_request(330, -1);
+    let left_section = GtkBox::new(Orientation::Vertical, 4);
+    left_section.set_hexpand(true);
     left_section.add_css_class("cpu-box");
 
     let brand_title = Label::builder()
@@ -772,21 +866,27 @@ fn build_cpu_panel() -> (GtkBox, Label, Label, Label, Label, FlowBox) {
 
     let flow_box = FlowBox::new();
     flow_box.set_valign(Align::Start);
-    flow_box.set_max_children_per_line(2);
+    flow_box.set_max_children_per_line(3);
     flow_box.set_selection_mode(SelectionMode::None);
-    flow_box.set_row_spacing(6);
-    flow_box.set_column_spacing(6);
+    flow_box.set_row_spacing(5);
+    flow_box.set_column_spacing(5);
 
-    let scroll = ScrolledWindow::builder()
+    let cores_scroll = ScrolledWindow::builder()
         .hscrollbar_policy(PolicyType::Never)
-        .vscrollbar_policy(PolicyType::Automatic)
+        .vscrollbar_policy(PolicyType::External)
+        .min_content_height(68)
+        .max_content_height(238)
+        .propagate_natural_height(true)
+        .vexpand(false)
+        .css_classes(["hidden-scroll"])
         .child(&flow_box)
-        .height_request(178)
         .build();
 
     let cores_wrapper = GtkBox::new(Orientation::Vertical, 0);
     cores_wrapper.add_css_class("cores-wrapper");
-    cores_wrapper.append(&scroll);
+    cores_wrapper.set_vexpand(false);
+    cores_wrapper.append(&cores_scroll);
+    left_section.set_vexpand(false);
     left_section.append(&cores_wrapper);
 
     let bottom_row = GtkBox::new(Orientation::Horizontal, 20);
@@ -850,45 +950,82 @@ fn build_cpu_panel() -> (GtkBox, Label, Label, Label, Label, FlowBox) {
     )
 }
 
-fn build_mid_panel() -> (GtkBox, Label, Label, Label, ProgressBar, Label) {
-    let mid_section = GtkBox::new(Orientation::Vertical, 15);
+fn build_mid_panel() -> (
+    GtkBox,
+    GtkBox,
+    Label,
+    Label,
+    Label,
+    Label,
+    Label,
+    ProgressBar,
+    Label,
+) {
+    let mid_section = GtkBox::new(Orientation::Vertical, 10);
     mid_section.set_hexpand(true);
     mid_section.set_valign(Align::Center);
     mid_section.set_halign(Align::Center);
 
-    let pwr_box = GtkBox::new(Orientation::Vertical, 5);
+    let telemetry_card = GtkBox::new(Orientation::Vertical, 8);
+    telemetry_card.add_css_class("power-battery-card");
+
+    let top_row = GtkBox::new(Orientation::Horizontal, 18);
+    top_row.set_halign(Align::Center);
+
+    let pwr_box = GtkBox::new(Orientation::Vertical, 2);
     pwr_box.set_halign(Align::Center);
     let pwr_title = Label::builder()
         .label("SYS POWER")
         .css_classes(["dash-title"])
         .halign(Align::Center)
-        .justify(gtk4::Justification::Center)
         .build();
     let system_pwr_lbl = Label::builder()
         .label("N/A")
         .css_classes(["dash-value-small"])
         .halign(Align::Center)
-        .justify(gtk4::Justification::Center)
+        .build();
+    let avg_pwr_lbl = Label::builder()
+        .label("avg —")
+        .css_classes(["auth-sub"])
+        .halign(Align::Center)
         .build();
     pwr_box.append(&pwr_title);
     pwr_box.append(&system_pwr_lbl);
+    pwr_box.append(&avg_pwr_lbl);
 
-    let temp_box = GtkBox::new(Orientation::Vertical, 5);
+    let temp_box = GtkBox::new(Orientation::Vertical, 2);
     temp_box.set_halign(Align::Center);
     let temp_title = Label::builder()
         .label("SYS TEMP")
         .css_classes(["dash-title"])
         .halign(Align::Center)
-        .justify(gtk4::Justification::Center)
         .build();
     let system_temp_lbl = Label::builder()
         .label("N/A")
         .css_classes(["dash-value-small"])
         .halign(Align::Center)
-        .justify(gtk4::Justification::Center)
+        .build();
+    let fan_rpm_lbl = Label::builder()
+        .label("fan N/A")
+        .css_classes(["auth-sub"])
+        .halign(Align::Center)
         .build();
     temp_box.append(&temp_title);
     temp_box.append(&system_temp_lbl);
+    temp_box.append(&fan_rpm_lbl);
+
+    top_row.append(&pwr_box);
+    top_row.append(&temp_box);
+
+    let battery_lbl = Label::builder()
+        .label("AC Power")
+        .css_classes(["custom-row-title"])
+        .halign(Align::Center)
+        .justify(gtk4::Justification::Center)
+        .build();
+
+    telemetry_card.append(&top_row);
+    telemetry_card.append(&battery_lbl);
 
     let mem_box = GtkBox::new(Orientation::Vertical, 5);
     mem_box.set_halign(Align::Center);
@@ -896,22 +1033,20 @@ fn build_mid_panel() -> (GtkBox, Label, Label, Label, ProgressBar, Label) {
         .label("MEMORY")
         .css_classes(["dash-title"])
         .halign(Align::Center)
-        .justify(gtk4::Justification::Center)
         .build();
     let mem_bar = ProgressBar::new();
     mem_bar.set_hexpand(true);
-    mem_bar.set_height_request(12);
+    mem_bar.set_height_request(10);
     mem_bar.add_css_class("mem-bar");
     let mem_lbl = Label::builder()
         .label("0.0 / 0.0 GB")
         .css_classes(["dash-value-small"])
         .halign(Align::Center)
-        .justify(gtk4::Justification::Center)
         .build();
 
     let boost_btn = Button::with_label("Boost");
     boost_btn.add_css_class("boost-btn-style");
-    boost_btn.set_margin_top(5);
+    boost_btn.set_margin_top(4);
 
     boost_btn.connect_clicked(|btn| {
         if let Some(root_w) = btn.root().and_then(|r| r.downcast::<Window>().ok()) {
@@ -924,22 +1059,16 @@ fn build_mid_panel() -> (GtkBox, Label, Label, Label, ProgressBar, Label) {
     mem_box.append(&mem_lbl);
     mem_box.append(&boost_btn);
 
-    let battery_lbl = Label::builder()
-        .label("AC / No Battery")
-        .css_classes(["auth-sub"])
-        .halign(Align::Center)
-        .justify(gtk4::Justification::Center)
-        .build();
-
-    mid_section.append(&pwr_box);
-    mid_section.append(&temp_box);
-    mid_section.append(&battery_lbl);
+    mid_section.append(&telemetry_card);
     mid_section.append(&mem_box);
 
     (
         mid_section,
+        top_row,
         system_pwr_lbl,
+        avg_pwr_lbl,
         system_temp_lbl,
+        fan_rpm_lbl,
         battery_lbl,
         mem_bar,
         mem_lbl,
@@ -1053,7 +1182,18 @@ fn create_gpu_card(gpu: &GpuSnapshot) -> GpuViews {
 }
 
 fn update_ui_animated(w: &DashboardWidgets, snap: &SystemSnapshot, vs: &VisualState) {
-    w.cpu_brand_lbl.set_label(&snap.cpu_name);
+    if snap.cpu_name.is_empty() {
+        return;
+    }
+    if !w.has_first_snapshot.get() {
+        w.has_first_snapshot.set(true);
+        w.loading_box.set_visible(false);
+        w.main_box.set_opacity(1.0);
+    }
+    if *w.last_cpu_brand.borrow() != snap.cpu_name {
+        w.cpu_brand_lbl.set_label(&snap.cpu_name);
+        *w.last_cpu_brand.borrow_mut() = snap.cpu_name.clone();
+    }
     // Display exact live CPU usage on text readout (no EMA lag).
     w.total_cpu_lbl.set_label(&format!("{:.1} %", snap.cpu_usage));
 
@@ -1079,10 +1219,19 @@ fn update_ui_animated(w: &DashboardWidgets, snap: &SystemSnapshot, vs: &VisualSt
     }
 
     if snap.system_avg_temp_c > 0.1 {
-        w.system_temp_lbl
-            .set_label(&format!("{:.0}°C", snap.system_avg_temp_c));
+        let col = thermal_hex(snap.system_avg_temp_c);
+        w.system_temp_lbl.set_markup(&format!(
+            "<span foreground=\"{}\">{:.0}°C</span>",
+            col, snap.system_avg_temp_c
+        ));
     } else {
         w.system_temp_lbl.set_label("N/A");
+    }
+
+    if let Some(rpm) = snap.fan_rpm {
+        w.fan_rpm_lbl.set_label(&format!("fan {} RPM", rpm));
+    } else {
+        w.fan_rpm_lbl.set_label("fan N/A");
     }
 
     if snap.battery.present {
@@ -1138,9 +1287,10 @@ fn update_ui_animated(w: &DashboardWidgets, snap: &SystemSnapshot, vs: &VisualSt
         }
     }
 
-    let cpu_temp_str = snap
-        .cpu_temp
-        .map_or("N/A".to_string(), |t| format!("{:.0}°C", t));
+    let cpu_temp_markup = snap.cpu_temp.map_or_else(
+        || "N/A".to_string(),
+        |t| format!("<span foreground=\"{}\">{:.0}°C</span>", thermal_hex(t), t),
+    );
 
     for i in 0..c_views.len() {
         if let Some(view) = c_views.get(i) {
@@ -1153,7 +1303,7 @@ fn update_ui_animated(w: &DashboardWidgets, snap: &SystemSnapshot, vs: &VisualSt
                     child.remove_css_class("core-offline");
                     let usage = snap.cores_usage.get(i).cloned().unwrap_or(0.0);
                     view.usage
-                        .set_label(&format!("{:.0}% | {}", usage, cpu_temp_str));
+                        .set_markup(&format!("{:.0}% | {}", usage, cpu_temp_markup));
                 }
             }
         }
@@ -1185,9 +1335,16 @@ fn update_ui_animated(w: &DashboardWidgets, snap: &SystemSnapshot, vs: &VisualSt
     for (i, gpu) in snap.gpus.iter().enumerate() {
         if let Some(view) = views.get(i) {
             if let Some(current_util) = vs.gpus_util.get(i) {
-                view.bar
-                    .set_fraction((current_util / 100.0).clamp(0.0, 1.0));
-                view.bar_lbl.set_label(&format!("{:.0}%", current_util));
+                let pct_int = current_util.round().clamp(0.0, 100.0) as u32;
+                if pct_int == 0 {
+                    view.bar.set_fraction(0.0);
+                    view.bar.add_css_class("gpu-bar-zero");
+                } else {
+                    view.bar.remove_css_class("gpu-bar-zero");
+                    view.bar
+                        .set_fraction((current_util / 100.0).clamp(0.01, 1.0));
+                }
+                view.bar_lbl.set_label(&format!("{}%", pct_int));
             }
 
             if gpu.is_integrated && gpu.pwr_w == 0.0 {
@@ -1225,25 +1382,64 @@ fn update_ui_animated(w: &DashboardWidgets, snap: &SystemSnapshot, vs: &VisualSt
 }
 
 pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
-    let container = GtkBox::new(Orientation::Vertical, 0);
+    let container = GtkBox::new(Orientation::Vertical, 8);
+    container.set_hexpand(true);
+    container.set_vexpand(false);
 
     let main_box = CenterBox::new();
     main_box.add_css_class("glass-monitor");
     main_box.set_hexpand(true);
+    main_box.set_vexpand(false);
+    main_box.set_opacity(0.0);
+
+    let loading_box = GtkBox::new(Orientation::Vertical, 6);
+    loading_box.set_halign(Align::Center);
+    loading_box.set_valign(Align::Center);
+    loading_box.append(
+        &Label::builder()
+            .label("Initializing hardware sensors...")
+            .css_classes(["dash-title"])
+            .halign(Align::Center)
+            .build(),
+    );
+    let monitor_overlay = gtk4::Overlay::new();
+    monitor_overlay.set_hexpand(true);
+    monitor_overlay.set_vexpand(false);
+    monitor_overlay.set_child(Some(&main_box));
+    monitor_overlay.add_overlay(&loading_box);
 
     let (left_sec, cpu_brand_lbl, total_cpu_lbl, max_freq_lbl, cpu_pwr_lbl, flow_box) =
         build_cpu_panel();
-    let (mid_sec, system_pwr_lbl, system_temp_lbl, battery_lbl, mem_bar, mem_lbl) =
-        build_mid_panel();
+    let (
+        mid_sec,
+        telemetry_top_row,
+        system_pwr_lbl,
+        avg_pwr_lbl,
+        system_temp_lbl,
+        fan_rpm_lbl,
+        battery_lbl,
+        mem_bar,
+        mem_lbl,
+    ) = build_mid_panel();
     let right_sec = GtkBox::new(Orientation::Horizontal, 15);
     right_sec.add_css_class("gpu-container");
 
+    let gpu_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::External)
+        .vscrollbar_policy(PolicyType::Never)
+        .propagate_natural_width(true)
+        .propagate_natural_height(true)
+        .max_content_width(420)
+        .css_classes(["hidden-scroll"])
+        .child(&right_sec)
+        .build();
+    gpu_scroll.set_margin_start(10);
+
     left_sec.set_margin_end(10);
-    right_sec.set_margin_start(10);
 
     main_box.set_start_widget(Some(&left_sec));
     main_box.set_center_widget(Some(&mid_sec));
-    main_box.set_end_widget(Some(&right_sec));
+    main_box.set_end_widget(Some(&gpu_scroll));
 
     let widgets = Rc::new(DashboardWidgets {
         cpu_brand_lbl,
@@ -1251,14 +1447,21 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
         max_freq_lbl,
         cpu_pwr_lbl,
         system_pwr_lbl,
+        avg_pwr_lbl,
         system_temp_lbl,
+        fan_rpm_lbl,
         battery_lbl,
+        telemetry_top_row,
         mem_bar,
         mem_lbl,
         core_views: RefCell::new(Vec::new()),
         gpu_views: RefCell::new(Vec::new()),
         gpu_container: right_sec,
         flow_box,
+        has_first_snapshot: Cell::new(false),
+        main_box: main_box.clone(),
+        loading_box,
+        last_cpu_brand: RefCell::new(String::new()),
     });
 
     let target_snapshot = Rc::new(RefCell::new(SystemSnapshot::default()));
@@ -1268,10 +1471,21 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
         gpus_util: Vec::new(),
     }));
 
+    let pwr_history: Rc<RefCell<std::collections::VecDeque<f64>>> =
+        Rc::new(RefCell::new(std::collections::VecDeque::with_capacity(60)));
     glib::timeout_add_local(
         Duration::from_millis(100),
-        clone!(@strong target_snapshot => @default-return glib::ControlFlow::Continue, move || {
+        clone!(@strong target_snapshot, @strong pwr_history, @weak widgets => @default-return glib::ControlFlow::Continue, move || {
             while let Ok(snap) = receiver.try_recv() {
+                if snap.system_total_power_w > 0.1 {
+                    let mut h = pwr_history.borrow_mut();
+                    if h.len() >= 60 {
+                        h.pop_front();
+                    }
+                    h.push_back(snap.system_total_power_w);
+                    let avg = h.iter().sum::<f64>() / h.len() as f64;
+                    widgets.avg_pwr_lbl.set_label(&format!("avg {:.1} W", avg));
+                }
                 *target_snapshot.borrow_mut() = snap;
             }
             glib::ControlFlow::Continue
@@ -1295,6 +1509,25 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
             } else {
                 for (i, gpu) in target.gpus.iter().enumerate() {
                     vs.gpus_util[i] += (gpu.util - vs.gpus_util[i]) * 0.45;
+                    if gpu.util == 0.0 && vs.gpus_util[i] < 0.5 {
+                        vs.gpus_util[i] = 0.0;
+                    }
+                }
+            }
+
+            if let Some(root_w) = widgets.telemetry_top_row.root() {
+                let win_h = root_w.height();
+                let want_vertical = win_h >= 780;
+                let target_orient = if want_vertical {
+                    Orientation::Vertical
+                } else {
+                    Orientation::Horizontal
+                };
+                if widgets.telemetry_top_row.orientation() != target_orient {
+                    widgets.telemetry_top_row.set_orientation(target_orient);
+                    widgets
+                        .telemetry_top_row
+                        .set_spacing(if want_vertical { 8 } else { 18 });
                 }
             }
 
@@ -1350,7 +1583,7 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
     header_bar.append(&settings_btn);
 
     container.append(&header_bar);
-    container.append(&main_box);
+    container.append(&monitor_overlay);
 
     container
 }

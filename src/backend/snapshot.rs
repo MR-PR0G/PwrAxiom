@@ -8,6 +8,7 @@ const GOVERNOR_GLOB: &str = "/sys/devices/system/cpu/cpu*/cpufreq/scaling_govern
 const EPP_PATH: &str = "/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference";
 const EPP_GLOB: &str = "/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference";
 const MAX_PERF_PCT_PATH: &str = "/sys/devices/system/cpu/intel_pstate/max_perf_pct";
+const MIN_PERF_PCT_PATH: &str = "/sys/devices/system/cpu/intel_pstate/min_perf_pct";
 const NO_TURBO_PATH: &str = "/sys/devices/system/cpu/intel_pstate/no_turbo";
 const BOOST_PATH: &str = "/sys/devices/system/cpu/cpufreq/boost";
 const ASPM_POLICY_PATH: &str = "/sys/module/pcie_aspm/parameters/policy";
@@ -16,6 +17,10 @@ const SATA_ALPM_GLOB: &str = "/sys/class/scsi_host/host*/link_power_management_p
 const HDA_POWER_SAVE_PATH: &str = "/sys/module/snd_hda_intel/parameters/power_save";
 const DIRTY_WRITEBACK_PATH: &str = "/proc/sys/vm/dirty_writeback_centisecs";
 const NMI_WATCHDOG_PATH: &str = "/proc/sys/kernel/nmi_watchdog";
+const SWAPPINESS_PATH: &str = "/proc/sys/vm/swappiness";
+const DRM_DIR: &str = "/sys/class/drm";
+const INTEL_GPU_MAX_FREQ_GLOB: &str = "/sys/class/drm/card*/gt_max_freq_mhz";
+const AMD_GPU_DPM_GLOB: &str = "/sys/class/drm/card*/device/power_dpm_force_performance_level";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemBaseline {
@@ -29,6 +34,16 @@ pub struct SystemBaseline {
     pub hda_power_save: Option<u8>,
     pub dirty_writeback_cs: Option<u32>,
     pub nmi_watchdog: Option<u8>,
+    #[serde(default)]
+    pub min_perf_pct: Option<u8>,
+    #[serde(default)]
+    pub wifi_power_save: Option<String>,
+    #[serde(default)]
+    pub swappiness: Option<u8>,
+    #[serde(default)]
+    pub intel_gpu_max_mhz: Option<u32>,
+    #[serde(default)]
+    pub amd_gpu_dpm: Option<String>,
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {
@@ -60,6 +75,51 @@ fn read_first_sata_alpm() -> Option<String> {
     None
 }
 
+fn read_first_intel_gpu_max_mhz() -> Option<u32> {
+    let entries = fs::read_dir(DRM_DIR).ok()?;
+    for entry in entries.flatten() {
+        let freq_path = entry.path().join("gt_max_freq_mhz");
+        if let Some(val) = read_trimmed(&freq_path).and_then(|s| s.parse::<u32>().ok()) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn read_first_amd_gpu_dpm() -> Option<String> {
+    let entries = fs::read_dir(DRM_DIR).ok()?;
+    for entry in entries.flatten() {
+        let dpm_path = entry.path().join("device/power_dpm_force_performance_level");
+        if let Some(val) = read_trimmed(&dpm_path) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn read_wifi_power_save() -> Option<String> {
+    let dev_out = std::process::Command::new("iw").arg("dev").output().ok()?;
+    if !dev_out.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&dev_out.stdout);
+    let iface = stdout
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Interface ").map(str::trim))?;
+    let ps_out = std::process::Command::new("iw")
+        .args(["dev", iface, "get", "power_save"])
+        .output()
+        .ok()?;
+    if !ps_out.status.success() {
+        return None;
+    }
+    let ps_stdout = String::from_utf8_lossy(&ps_out.stdout);
+    ps_stdout.lines().find_map(|line| {
+        let val = line.trim().strip_prefix("Power save:")?.trim();
+        matches!(val, "on" | "off").then(|| val.to_string())
+    })
+}
+
 /// Captures the current system power-tuning baseline from sysfs/procfs.
 pub fn capture() -> SystemBaseline {
     SystemBaseline {
@@ -74,6 +134,11 @@ pub fn capture() -> SystemBaseline {
         dirty_writeback_cs: read_trimmed(Path::new(DIRTY_WRITEBACK_PATH))
             .and_then(|s| s.parse().ok()),
         nmi_watchdog: read_trimmed(Path::new(NMI_WATCHDOG_PATH)).and_then(|s| s.parse().ok()),
+        min_perf_pct: read_trimmed(Path::new(MIN_PERF_PCT_PATH)).and_then(|s| s.parse().ok()),
+        wifi_power_save: read_wifi_power_save(),
+        swappiness: read_trimmed(Path::new(SWAPPINESS_PATH)).and_then(|s| s.parse().ok()),
+        intel_gpu_max_mhz: read_first_intel_gpu_max_mhz(),
+        amd_gpu_dpm: read_first_amd_gpu_dpm(),
     }
 }
 
@@ -81,8 +146,17 @@ pub fn baseline_path() -> PathBuf {
     crate::config::config_dir().join("baseline.json")
 }
 
+pub fn previous_path() -> PathBuf {
+    crate::config::config_dir().join("previous_state.json")
+}
+
 pub fn load() -> Option<SystemBaseline> {
     let content = fs::read_to_string(baseline_path()).ok()?;
+    serde_json::from_str(&content).ok()
+}
+
+pub fn load_previous() -> Option<SystemBaseline> {
+    let content = fs::read_to_string(previous_path()).ok()?;
     serde_json::from_str(&content).ok()
 }
 
@@ -100,6 +174,19 @@ pub fn ensure_saved() -> SystemBaseline {
         let _ = fs::write(path, json);
     }
     baseline
+}
+
+/// Captures and overwrites `previous_state.json` with the current system state.
+pub fn save_previous() -> SystemBaseline {
+    let state = capture();
+    let path = previous_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&state) {
+        let _ = fs::write(path, json);
+    }
+    state
 }
 
 fn push_single_write(out: &mut String, path: &str, value: &str) {
@@ -149,6 +236,24 @@ pub fn build_restore_script(b: &SystemBaseline) -> String {
     if let Some(nmi) = b.nmi_watchdog {
         push_single_write(&mut script, NMI_WATCHDOG_PATH, &nmi.to_string());
     }
+    if let Some(min_pct) = b.min_perf_pct {
+        push_single_write(&mut script, MIN_PERF_PCT_PATH, &min_pct.to_string());
+    }
+    if let Some(ref wifi) = b.wifi_power_save {
+        script.push_str(&format!(
+            "if command -v iw >/dev/null 2>&1; then for iface in $(iw dev 2>/dev/null | awk '$1==\"Interface\"{{print $2}}'); do iw dev \"$iface\" set power_save '{}' 2>/dev/null || true; done; fi\n",
+            wifi
+        ));
+    }
+    if let Some(sw) = b.swappiness {
+        push_single_write(&mut script, SWAPPINESS_PATH, &sw.to_string());
+    }
+    if let Some(mhz) = b.intel_gpu_max_mhz {
+        push_glob_write(&mut script, INTEL_GPU_MAX_FREQ_GLOB, &mhz.to_string());
+    }
+    if let Some(ref dpm) = b.amd_gpu_dpm {
+        push_glob_write(&mut script, AMD_GPU_DPM_GLOB, dpm);
+    }
 
     script
 }
@@ -170,6 +275,11 @@ mod tests {
             hda_power_save: Some(1),
             dirty_writeback_cs: Some(500),
             nmi_watchdog: Some(1),
+            min_perf_pct: Some(20),
+            wifi_power_save: Some("off".to_string()),
+            swappiness: Some(60),
+            intel_gpu_max_mhz: Some(1150),
+            amd_gpu_dpm: Some("auto".to_string()),
         };
 
         let script = build_restore_script(&baseline);
@@ -185,6 +295,11 @@ mod tests {
         assert!(script.contains(HDA_POWER_SAVE_PATH));
         assert!(script.contains(DIRTY_WRITEBACK_PATH));
         assert!(script.contains(NMI_WATCHDOG_PATH));
+        assert!(script.contains(MIN_PERF_PCT_PATH));
+        assert!(script.contains("set power_save 'off'"));
+        assert!(script.contains(SWAPPINESS_PATH));
+        assert!(script.contains(INTEL_GPU_MAX_FREQ_GLOB));
+        assert!(script.contains(AMD_GPU_DPM_GLOB));
     }
 
     #[test]

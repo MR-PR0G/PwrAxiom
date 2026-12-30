@@ -1,7 +1,7 @@
 use glib::clone;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box, Button, Label, Orientation, PasswordEntry, PolicyType, ProgressBar,
+    Align, Box, Button, Label, Orientation, Overlay, PasswordEntry, PolicyType, ProgressBar,
     ScrolledWindow, Window,
 };
 use std::cell::RefCell;
@@ -51,10 +51,21 @@ fn open_info_dialog(parent_win: Option<&Window>, title: &str, text: &str) {
 
     let scroll = ScrolledWindow::builder()
         .hscrollbar_policy(PolicyType::Never)
-        .vscrollbar_policy(PolicyType::Automatic)
+        .vscrollbar_policy(PolicyType::External)
         .vexpand(true)
+        .css_classes(["hidden-scroll"])
         .child(&lbl_desc)
         .build();
+
+    let scroll_overlay = Overlay::new();
+    scroll_overlay.set_vexpand(true);
+    scroll_overlay.set_child(Some(&scroll));
+    let fade = Box::new(Orientation::Vertical, 0);
+    fade.add_css_class("scroll-fade-bottom");
+    fade.set_height_request(28);
+    fade.set_valign(Align::End);
+    fade.set_can_target(false);
+    scroll_overlay.add_overlay(&fade);
 
     let close_btn = Button::with_label("Close");
     close_btn.add_css_class("boost-btn-style");
@@ -62,7 +73,7 @@ fn open_info_dialog(parent_win: Option<&Window>, title: &str, text: &str) {
     close_btn.connect_clicked(clone!(@weak dialog => move |_| dialog.close()));
 
     vbox.append(&lbl_title);
-    vbox.append(&scroll);
+    vbox.append(&scroll_overlay);
     vbox.append(&close_btn);
     dialog.set_child(Some(&vbox));
     dialog.present();
@@ -127,7 +138,7 @@ fn open_confirm_profile_dialog(
         .title(format!("Confirm {} Profile", profile_name))
         .modal(true)
         .default_width(500)
-        .default_height(460)
+        .default_height(520)
         .resizable(true)
         .build();
     dialog.add_css_class("auth-win");
@@ -198,11 +209,23 @@ fn open_confirm_profile_dialog(
 
     let scroll = ScrolledWindow::builder()
         .hscrollbar_policy(PolicyType::Never)
-        .vscrollbar_policy(PolicyType::Automatic)
+        .vscrollbar_policy(PolicyType::External)
+        .min_content_height(250)
         .vexpand(true)
+        .css_classes(["hidden-scroll"])
         .child(&preview_card)
         .build();
-    vbox.append(&scroll);
+
+    let scroll_overlay = Overlay::new();
+    scroll_overlay.set_vexpand(true);
+    scroll_overlay.set_child(Some(&scroll));
+    let fade = Box::new(Orientation::Vertical, 0);
+    fade.add_css_class("scroll-fade-bottom");
+    fade.set_height_request(28);
+    fade.set_valign(Align::End);
+    fade.set_can_target(false);
+    scroll_overlay.add_overlay(&fade);
+    vbox.append(&scroll_overlay);
 
     let pwd_entry = PasswordEntry::builder()
         .placeholder_text("Optional: one-time sudo password (for full kernel/GPU tweaks)")
@@ -240,6 +263,7 @@ fn open_confirm_profile_dialog(
 
     dialog.set_child(Some(&vbox));
     dialog.present();
+    pwd_entry.grab_focus();
 }
 
 fn open_sudo_fallback_dialog(
@@ -464,6 +488,7 @@ pub fn create() -> Box {
     let main_vbox = Box::new(Orientation::Vertical, 12);
     main_vbox.set_halign(Align::Fill);
     main_vbox.set_hexpand(true);
+    main_vbox.set_vexpand(true);
     main_vbox.set_margin_top(4);
 
     // ---- 1. Unified 3D Tactile 4-Mode Dock with Magnetic Hover ----

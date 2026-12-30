@@ -1,5 +1,5 @@
 use gtk4::prelude::*;
-use gtk4::{Application, CssProvider, PolicyType, ScrolledWindow, gdk};
+use gtk4::{Application, CssProvider, gdk};
 use std::cell::RefCell;
 use std::process::ExitCode;
 use std::rc::Rc;
@@ -81,18 +81,22 @@ fn main() -> ExitCode {
             .application(app)
             .title("Power Axiom")
             .default_width(980)
-            .default_height(750)
+            .default_height(720)
             .build();
 
         let rx = receiver.borrow_mut().take().expect("App activated twice?");
 
-        let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
-        root_box.set_halign(gtk4::Align::Fill);
+        let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        // Centered max natural width on wide monitors; fills height cleanly so
+        // the Monitoring Dashboard grows vertically while Custom Setup stays compact.
+        root_box.set_halign(gtk4::Align::Center);
         root_box.set_valign(gtk4::Align::Fill);
+        root_box.set_hexpand(false);
+        root_box.set_vexpand(true);
         root_box.set_margin_top(10);
-        root_box.set_margin_bottom(10);
-        root_box.set_margin_start(14);
-        root_box.set_margin_end(14);
+        root_box.set_margin_bottom(12);
+        root_box.set_margin_start(16);
+        root_box.set_margin_end(16);
 
         let dashboard_widget = ui::dashboard::create(rx);
         root_box.append(&dashboard_widget);
@@ -100,15 +104,9 @@ fn main() -> ExitCode {
         let controls_widget = ui::controls::create();
         root_box.append(&controls_widget);
 
-        let scrolled = ScrolledWindow::builder()
-            .hscrollbar_policy(PolicyType::Automatic)
-            .vscrollbar_policy(PolicyType::Automatic)
-            .hexpand(true)
-            .vexpand(true)
-            .child(&root_box)
-            .build();
-
-        window.set_child(Some(&scrolled));
+        // No outer ScrolledWindow: the UI is compact and responsive to fit cleanly
+        // without spawning unwanted vertical or horizontal scrollbars.
+        window.set_child(Some(&root_box));
         ui::dashboard::load_saved_theme();
         window.present();
     });

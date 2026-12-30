@@ -138,13 +138,25 @@ fn toggle_daemon(enable: bool) -> Result<(), String> {
 }
 
 fn command_exists(tool: &str) -> bool {
-    Command::new("which")
+    if Command::new("which")
         .arg(tool)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+    {
+        return true;
+    }
+
+    for dir in ["/usr/local/bin", "/usr/sbin", "/sbin", "/usr/bin"] {
+        let path = format!("{}/{}", dir, tool);
+        if std::path::Path::new(&path).exists() {
+            return true;
+        }
+    }
+
+    false
 }
 
 fn install_hint_for_missing(missing: &[&str]) -> String {
@@ -212,6 +224,9 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
         .resizable(false)
         .build();
     dialog.add_css_class("settings-win");
+    if config::load_theme_mode() == "light" {
+        dialog.add_css_class("light-theme");
+    }
     if let Some(parent) = parent_win {
         dialog.set_transient_for(Some(parent));
     }
@@ -279,9 +294,10 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
     }
 
     let color_scroll = ScrolledWindow::builder()
-        .hscrollbar_policy(PolicyType::Automatic)
+        .hscrollbar_policy(PolicyType::External)
         .vscrollbar_policy(PolicyType::Never)
-        .min_content_height(46)
+        .min_content_height(40)
+        .css_classes(["color-strip-scroll"])
         .child(&color_line)
         .build();
     appearance_card.append(&color_scroll);
@@ -365,12 +381,14 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
     let tools_expander = Expander::builder()
         .label("HARDWARE & TOOLS CHECK")
         .expanded(false)
-        .css_classes(["cpu-brand"])
+        .css_classes(["cpu-brand", "expander-header"])
         .build();
 
     let tools_body = GtkBox::new(Orientation::Vertical, 4);
     tools_body.set_margin_top(6);
     let mut missing_tools: Vec<&str> = Vec::new();
+    let badge_registry: Rc<RefCell<Vec<(&'static str, Label)>>> =
+        Rc::new(RefCell::new(Vec::new()));
     for tool in [
         "powerprofilesctl",
         "nvidia-smi",
@@ -388,23 +406,81 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
             .label(if installed { "Installed" } else { "Missing" })
             .css_classes([if installed { "tool-ok" } else { "tool-missing" }])
             .build();
+        badge_registry.borrow_mut().push((tool, badge.clone()));
         tools_body.append(&create_row(tool, &badge));
     }
 
-    if !missing_tools.is_empty() {
-        let fix_btn = Button::builder()
-            .label("How to Fix Missing Tools")
-            .css_classes(["git-btn"])
-            .halign(Align::End)
-            .margin_top(6)
+    let action_btn = if !missing_tools.is_empty() {
+        let btn = Button::builder()
+            .label("Fix Missing Tools")
+            .css_classes(["boost-btn-style"])
+            .halign(Align::Center)
+            .width_request(220)
+            .margin_top(8)
             .build();
         let hint = install_hint_for_missing(&missing_tools);
         let fix_dialog_rc = open_dialog_rc.clone();
-        fix_btn.connect_clicked(clone!(@weak dialog => move |_| {
-            (*fix_dialog_rc)(Some(&dialog), "Fix Missing Tools", &hint);
+        let registry_for_poll = badge_registry.clone();
+        btn.connect_clicked(clone!(@weak dialog, @weak btn => move |_| {
+            let shell_cmd = "if command -v apt-get >/dev/null; then sudo apt-get install -y iw lm-sensors linux-cpupower || sudo apt-get install -y iw lm-sensors; elif command -v pacman >/dev/null; then sudo pacman -S --needed iw lm_sensors cpupower; elif command -v dnf >/dev/null; then sudo dnf install -y iw lm_sensors kernel-tools; elif command -v zypper >/dev/null; then sudo zypper install -y iw sensors cpupower; fi; echo; read -p 'Press Enter to close...' _";
+            let launched = ["x-terminal-emulator", "kitty", "foot", "alacritty", "gnome-terminal", "konsole", "xterm"]
+                .iter()
+                .find_map(|term| {
+                    let mut cmd = Command::new(term);
+                    if *term == "gnome-terminal" {
+                        cmd.args(["--", "bash", "-c", shell_cmd]);
+                    } else {
+                        cmd.args(["-e", "bash", "-c", shell_cmd]);
+                    }
+                    cmd.spawn().ok()
+                });
+            if launched.is_none() {
+                (*fix_dialog_rc)(Some(&dialog), "Fix Missing Tools", &hint);
+                return;
+            }
+
+            let mut ticks: u32 = 0;
+            let poll_registry = registry_for_poll.clone();
+            glib::timeout_add_local(
+                Duration::from_millis(1500),
+                clone!(@weak btn => @default-return glib::ControlFlow::Break, move || {
+                    ticks += 1;
+                    let mut all_installed = true;
+                    for (tool, badge) in poll_registry.borrow().iter() {
+                        if command_exists(tool) {
+                            badge.set_label("Installed");
+                            badge.set_css_classes(&["tool-ok"]);
+                        } else {
+                            badge.set_label("Missing");
+                            badge.set_css_classes(&["tool-missing"]);
+                            all_installed = false;
+                        }
+                    }
+                    if all_installed {
+                        btn.set_label("✓ Fixed — All Ready");
+                        btn.set_sensitive(false);
+                        btn.set_css_classes(&["git-btn"]);
+                        return glib::ControlFlow::Break;
+                    }
+                    if ticks >= 40 {
+                        return glib::ControlFlow::Break;
+                    }
+                    glib::ControlFlow::Continue
+                }),
+            );
         }));
-        tools_body.append(&fix_btn);
-    }
+        btn
+    } else {
+        Button::builder()
+            .label("✓ All Tools Installed")
+            .css_classes(["git-btn"])
+            .halign(Align::Center)
+            .width_request(220)
+            .margin_top(8)
+            .sensitive(false)
+            .build()
+    };
+    tools_body.append(&action_btn);
 
     tools_expander.set_child(Some(&tools_body));
     tools_card.append(&tools_expander);
@@ -412,14 +488,10 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
 
     // ---- 4. System Safety & Baseline ----
     let safety_card = build_card_container("System Safety");
-    let baseline_desc = match crate::backend::snapshot::load() {
-        Some(b) => format!(
-            "Baseline: gov={}, epp={}, aspm={}",
-            b.governor.as_deref().unwrap_or("—"),
-            b.epp.as_deref().unwrap_or("—"),
-            b.aspm_policy.as_deref().unwrap_or("—")
-        ),
-        None => "Baseline captured automatically on first profile apply.".to_string(),
+    let baseline_desc = if crate::backend::snapshot::load().is_some() {
+        "Baseline Ready"
+    } else {
+        "Not Saved Yet"
     };
     let restore_btn = Button::builder()
         .label("Restore")
@@ -440,7 +512,7 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
             }
         }
     }));
-    safety_card.append(&create_row(&baseline_desc, &restore_btn));
+    safety_card.append(&create_row(baseline_desc, &restore_btn));
     scroll_content.append(&safety_card);
 
     // ---- 5. About & Real Update Check ----
@@ -448,7 +520,28 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
     app_card.append(&create_row(
         APP_NAME,
         &Label::builder()
-            .label(format!("v{}  •  {}", env!("CARGO_PKG_VERSION"), AUTHOR))
+            .label(format!("v{}", env!("CARGO_PKG_VERSION")))
+            .css_classes(["app-about-value"])
+            .build(),
+    ));
+    app_card.append(&create_row(
+        "Author",
+        &Label::builder()
+            .label(AUTHOR)
+            .css_classes(["app-about-value"])
+            .build(),
+    ));
+    app_card.append(&create_row(
+        "License",
+        &Label::builder()
+            .label("MIT")
+            .css_classes(["app-about-value"])
+            .build(),
+    ));
+    app_card.append(&create_row(
+        "Repository",
+        &Label::builder()
+            .label("MR-PR0G/PwrAxiom")
             .css_classes(["app-about-value"])
             .build(),
     ));
@@ -560,7 +653,8 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
     ));
 
     let about_btn_row = GtkBox::new(Orientation::Horizontal, 8);
-    about_btn_row.set_halign(Align::End);
+    about_btn_row.set_homogeneous(true);
+    about_btn_row.set_margin_top(4);
     about_btn_row.append(&link_btn);
     about_btn_row.append(&open_release_btn);
     about_btn_row.append(&update_btn);
@@ -579,7 +673,10 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
 
     let close_btn = Button::with_label("Close");
     close_btn.add_css_class("git-btn");
-    close_btn.set_halign(Align::Center);
+    close_btn.set_halign(Align::Fill);
+    close_btn.set_hexpand(true);
+    close_btn.set_margin_start(44);
+    close_btn.set_margin_end(44);
     close_btn.connect_clicked(clone!(@weak dialog => move |_| dialog.close()));
     root.append(&close_btn);
 
