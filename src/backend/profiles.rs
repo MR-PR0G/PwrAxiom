@@ -1033,7 +1033,7 @@ fn build_profile_steps_impl(
             current: format!("{}–{} W", min_w, max_w),
             target: format!("{} W", target_w),
             command: format!(
-                "out=$(nvidia-smi -pl {target} 2>&1) || {{ printf '%s' \"$out\"; exit 1; }}; sleep 0.3; cur=$(nvidia-smi -q -d POWER 2>/dev/null | grep -m1 'Current Power Limit' | tr -s ' ' | cut -d' ' -f5 | cut -d. -f1); if [ \"$cur\" = \"{target}\" ]; then exit 0; fi; printf '%s' \"$out\"; if [ -n \"$out\" ]; then printf ' '; fi; printf 'current power limit is %s W' \"$cur\"; exit 1",
+                "out=$(nvidia-smi -pl {target} 2>&1) || {{ printf '%s' \"$out\"; exit 1; }}; sleep 0.3; cur=$(nvidia-smi -q -d POWER 2>/dev/null | grep -m1 'Current Power Limit' | awk '{{print $5}}' | cut -d. -f1); if [ \"$cur\" = \"{target}\" ]; then exit 0; fi; printf '%s' \"$out\"; if [ -n \"$out\" ]; then printf ' '; fi; printf 'current power limit is %s W' \"$cur\"; exit 1",
                 target = target_w
             ),
         });
@@ -2522,6 +2522,21 @@ mod tests {
             .expect("iGPU min step missing");
         assert_eq!(igpu_min.label, "Intel iGPU min freq → 500 MHz");
         assert!(igpu_min.command.contains("gt_min_freq_mhz"));
+    }
+
+    #[test]
+    fn nvidia_step_reads_current_limit_with_awk() {
+        let mut caps = mock_intel_caps();
+        caps.nvidia_min_w = Some(10);
+        caps.nvidia_max_w = Some(50);
+        let (steps, _) = build_profile_steps(Profile::Performance, &caps, false, &CustomConfig::default());
+        let nv = steps
+            .iter()
+            .find(|s| s.subsystem == "NVIDIA Power Limit")
+            .expect("NVIDIA step missing");
+        assert!(nv.command.contains("nvidia-smi -pl 50"));
+        assert!(nv.command.contains("awk '{print $5}'"));
+        assert!(!nv.command.contains("cut -d' ' -f5"));
     }
 
     #[test]
