@@ -1124,7 +1124,9 @@ fn build_mid_panel() -> (
 
     let boost_btn = Button::with_label("Boost");
     boost_btn.add_css_class("boost-btn-style");
-    boost_btn.set_halign(Align::Center);
+    boost_btn.set_halign(Align::Fill);
+    boost_btn.set_hexpand(true);
+    boost_btn.set_size_request(-1, 44);
     boost_btn.set_margin_top(4);
 
     boost_btn.connect_clicked(|btn| {
