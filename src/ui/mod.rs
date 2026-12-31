@@ -2,6 +2,8 @@ pub mod controls;
 pub mod custom_setup;
 pub mod dashboard;
 pub mod settings;
+pub mod tray;
+pub mod widgets;
 
 use gtk4::gdk::Display;
 use gtk4::{CssProvider, STYLE_PROVIDER_PRIORITY_APPLICATION};

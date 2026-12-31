@@ -48,6 +48,11 @@ impl BackendManager {
         ProfileRegistry::preview(profile, &self.hardware, &self.custom_config)
     }
 
+    pub fn record_applied_profile(&mut self, profile: Profile) {
+        self.current_profile = profile;
+        config::save_profile(profile);
+    }
+
     pub fn apply_profile(
         &mut self,
         profile: Profile,
@@ -55,8 +60,7 @@ impl BackendManager {
     ) -> Result<ApplyReport, ApplyError> {
         let report =
             ProfileRegistry::apply(profile, &self.hardware, &self.custom_config, sudo_password)?;
-        self.current_profile = profile;
-        config::save_profile(profile);
+        self.record_applied_profile(profile);
         Ok(report)
     }
 

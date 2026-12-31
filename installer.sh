@@ -10,7 +10,7 @@ NC='\033[0m'
 BOLD='\033[1m'
 
 echo -e "${BLUE}${BOLD}=========================================${NC}"
-echo -e "${BLUE}${BOLD}       Power Axiom Installer v0.4.0      ${NC}"
+echo -e "${BLUE}${BOLD}       Power Axiom Installer v0.5.0      ${NC}"
 echo -e "${BLUE}${BOLD}=========================================${NC}"
 
 if [ "$EUID" -ne 0 ]; then
@@ -129,10 +129,27 @@ echo -e "${BLUE}Configuring read-only sensor udev rules...${NC}"
 # Profile changes run with explicit Polkit (pkexec) authorization.
 cat << 'EOF' > /etc/udev/rules.d/99-pwraxiom.rules
 SUBSYSTEM=="hwmon", ACTION=="add", RUN+="/bin/chmod -R a+r /sys/class/hwmon"
+# Make RAPL energy counters readable for all users on Intel/AMD powercap layouts
+# (both /sys/class/powercap/intel-rapl:N and nested intel-rapl/intel-rapl:N).
+SUBSYSTEM=="powercap", ACTION=="add|change", RUN+="/bin/sh -c 'chmod a+r /sys$devpath/energy_uj 2>/dev/null; for f in /sys$devpath/intel-rapl:*/energy_uj; do chmod a+r $f 2>/dev/null || true; done; true'"
 EOF
 
 udevadm control --reload-rules || true
 udevadm trigger --subsystem-match=hwmon || true
+udevadm trigger --subsystem-match=powercap || true
+udevadm trigger --subsystem-match=powercap --action=change || true
+
+# Load the Intel MSR module on boot and allow MSR 0x150 OC-mailbox writes so
+# Custom Setup undervolting survives reboots and suspend/resume.
+if [ -e /dev/cpu/0/msr ] || [ -d /sys/module/msr ]; then
+    mkdir -p /etc/modules-load.d /etc/modprobe.d
+    echo "msr" > /etc/modules-load.d/pwraxiom-msr.conf
+    echo "options msr allow_writes=on" > /etc/modprobe.d/pwraxiom-msr.conf
+    modprobe msr 2>/dev/null || true
+    if [ -w /sys/module/msr/parameters/allow_writes ]; then
+        echo on > /sys/module/msr/parameters/allow_writes 2>/dev/null || true
+    fi
+fi
 
 echo -e "${BLUE}Copying executable to /usr/local/bin/pwraxiom...${NC}"
 rm -f /usr/local/bin/pwraxiom-core /usr/local/bin/pwraxiom
@@ -161,6 +178,40 @@ if [ -f "./packaging/pwraxiom-daemon.service" ]; then
     fi
 else
     echo -e "${YELLOW}Warning: ./packaging/pwraxiom-daemon.service not found. Skipping daemon unit install.${NC}"
+fi
+
+echo -e "${BLUE}Installing suspend/resume + boot profile reapply hooks...${NC}"
+if [ -f "./packaging/pwraxiom-reapply.service" ] && [ -d /usr/lib/systemd ] && [ -d /run/systemd/system ]; then
+    install -m 644 "./packaging/pwraxiom-reapply.service" /usr/lib/systemd/system/pwraxiom-reapply.service
+    systemctl daemon-reload 2>/dev/null || true
+    systemctl enable pwraxiom-reapply.service 2>/dev/null || true
+elif [ -f "./packaging/pwraxiom-reapply.service" ] && [ -d /usr/lib/systemd ]; then
+    install -m 644 "./packaging/pwraxiom-reapply.service" /usr/lib/systemd/system/pwraxiom-reapply.service
+fi
+
+if [ -f "./packaging/99-pwraxiom-sleep" ]; then
+    if [ -d /usr/lib/systemd ]; then
+        mkdir -p /usr/lib/systemd/system-sleep
+        install -m 755 "./packaging/99-pwraxiom-sleep" /usr/lib/systemd/system-sleep/99-pwraxiom
+    elif [ -d /lib/systemd ]; then
+        mkdir -p /lib/systemd/system-sleep
+        install -m 755 "./packaging/99-pwraxiom-sleep" /lib/systemd/system-sleep/99-pwraxiom
+    fi
+    if [ -d /etc/elogind ] || [ -d /lib/elogind ] || [ -d /usr/lib/elogind ]; then
+        mkdir -p /etc/elogind/system-sleep
+        install -m 755 "./packaging/99-pwraxiom-sleep" /etc/elogind/system-sleep/99-pwraxiom
+    fi
+fi
+
+if [ -d /etc/local.d ] && command -v rc-update &> /dev/null; then
+    cat << 'EOF' > /etc/local.d/pwraxiom-reapply.start
+#!/bin/sh
+if [ -x /usr/local/bin/pwraxiom ]; then
+    /usr/local/bin/pwraxiom --reapply >>/var/log/pwraxiom-reapply.log 2>&1 || true
+fi
+EOF
+    chmod 755 /etc/local.d/pwraxiom-reapply.start
+    rc-update add local default 2>/dev/null || true
 fi
 
 ICON_SRC="./pwraxiomicon.png"

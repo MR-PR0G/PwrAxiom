@@ -2,7 +2,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 
 use crate::backend::executor::{
-    execute_command, execute_privileged, execute_with_sudo, ExecError,
+    execute_command, execute_privileged, execute_privileged_streaming, execute_with_sudo,
+    execute_with_sudo_streaming, ExecError,
 };
 use crate::backend::hardware::{HardwareCapabilities, HardwareManager};
 
@@ -13,6 +14,17 @@ pub enum Profile {
     Performance,
     Save,
     UltraSave,
+}
+
+impl Profile {
+    pub fn ppd_target(self) -> &'static str {
+        match self {
+            Profile::Performance => "performance",
+            Profile::Balanced => "balanced",
+            Profile::Save | Profile::UltraSave => "power-saver",
+            Profile::Custom => "balanced",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,7 +46,7 @@ pub struct CustomConfig {
     pub turbo_enabled: bool,
     /// Optional core count cap (0 = keep all cores online; otherwise clamped to 2..=cpu_count).
     pub max_online_cores: usize,
-    /// Optional safe-bounded undervolt request (mV, clamped to -50..=0). Applied only when supported.
+    /// Optional safe-bounded undervolt request (mV, clamped to -70..=0). Applied only when supported.
     pub undervolt_mv: i32,
     pub gpu_mode: GpuMode,
     pub aspm_policy: Option<String>,
@@ -53,6 +65,14 @@ pub struct CustomConfig {
     #[serde(default)]
     pub rapl_pl1_w: Option<u32>,
     #[serde(default)]
+    pub rapl_pl2_w: Option<u32>,
+    #[serde(default)]
+    pub intel_gpu_max_mhz: Option<u32>,
+    #[serde(default)]
+    pub intel_gpu_min_mhz: Option<u32>,
+    #[serde(default)]
+    pub nvidia_autosuspend: Option<bool>,
+    #[serde(default)]
     pub nvidia_pl_w: Option<u32>,
     #[serde(default)]
     pub battery_charge_limit_pct: Option<u8>,
@@ -60,6 +80,10 @@ pub struct CustomConfig {
     pub intel_epb: Option<u8>,
     #[serde(default)]
     pub io_scheduler: Option<String>,
+    #[serde(default)]
+    pub hwp_dynamic_boost: Option<bool>,
+    #[serde(default)]
+    pub intel_energy_efficiency: Option<bool>,
 }
 
 fn default_swappiness() -> u8 {
@@ -90,10 +114,16 @@ impl Default for CustomConfig {
             swappiness: 60,
             min_freq_pct: 20,
             rapl_pl1_w: None,
+            rapl_pl2_w: None,
+            intel_gpu_max_mhz: None,
+            intel_gpu_min_mhz: None,
+            nvidia_autosuspend: None,
             nvidia_pl_w: None,
             battery_charge_limit_pct: None,
             intel_epb: None,
             io_scheduler: None,
+            hwp_dynamic_boost: None,
+            intel_energy_efficiency: None,
         }
     }
 }
@@ -103,7 +133,9 @@ impl CustomConfig {
         self.max_freq_pct = self.max_freq_pct.clamp(35, 100);
         self.min_freq_pct = self.min_freq_pct.clamp(10, self.max_freq_pct);
         self.swappiness = self.swappiness.clamp(1, 100);
-        self.undervolt_mv = self.undervolt_mv.clamp(-50, 0);
+        self.undervolt_mv = self
+            .undervolt_mv
+            .clamp(crate::backend::undervolt::MIN_UNDERVOLT_MV, 0);
         self.dirty_writeback_cs = self.dirty_writeback_cs.clamp(100, 12000);
         self.battery_charge_limit_pct = self.battery_charge_limit_pct.map(|v| v.clamp(50, 100));
         self.intel_epb = self.intel_epb.map(|v| v.min(15));
@@ -131,6 +163,7 @@ pub enum ApplyError {
 #[derive(Debug, Clone, Default)]
 pub struct ApplyReport {
     pub applied: Vec<String>,
+    pub verified: Vec<String>,
     pub skipped: Vec<String>,
     pub failed: Vec<String>,
     pub warnings: Vec<String>,
@@ -144,6 +177,13 @@ impl ApplyReport {
                 "Applied ({}):\n• {}",
                 self.applied.len(),
                 self.applied.join("\n• ")
+            ));
+        }
+        if !self.verified.is_empty() {
+            lines.push(format!(
+                "Verified ({}):\n• {}",
+                self.verified.len(),
+                self.verified.join("\n• ")
             ));
         }
         if !self.skipped.is_empty() {
@@ -169,6 +209,31 @@ impl ApplyReport {
             lines.join("\n\n")
         }
     }
+}
+
+fn shell_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "'\\''"))
+}
+
+fn clean_shell_error(raw: &str) -> String {
+    let mut text = raw.trim().to_string();
+    if let Some(rest) = text.strip_prefix("sh: ") {
+        if let Some((_line, tail)) = rest.split_once(": ") {
+            text = tail.trim().to_string();
+        }
+    }
+    while let Some(rest) = text.strip_prefix("echo: ") {
+        text = rest.trim().to_string();
+    }
+    text
+}
+
+fn is_aspm_unsupported_error(reason_lower: &str) -> bool {
+    reason_lower.contains("i/o error")
+        || reason_lower.contains("input/output error")
+        || reason_lower.contains("invalid argument")
+        || reason_lower.contains("operation not supported")
+        || reason_lower.contains("permission denied")
 }
 
 #[derive(Debug, Clone)]
@@ -250,9 +315,20 @@ impl ProfileRegistry {
         custom: &CustomConfig,
         sudo_password: Option<&str>,
     ) -> Result<ApplyReport, ApplyError> {
+        Self::apply_with_progress(profile, hw, custom, sudo_password, |_, _, _| {})
+    }
+
+    pub fn apply_with_progress(
+        profile: Profile,
+        hw: &HardwareManager,
+        custom: &CustomConfig,
+        sudo_password: Option<&str>,
+        mut on_progress: impl FnMut(usize, usize, &str),
+    ) -> Result<ApplyReport, ApplyError> {
         let caps = hw.probe();
         let mut report = ApplyReport::default();
 
+        on_progress(0, 1, "Saving baseline & previous state...");
         // Save baseline snapshot once before the first tuning operation.
         let _ = crate::backend::snapshot::ensure_saved();
         crate::backend::snapshot::save_previous();
@@ -271,6 +347,7 @@ impl ProfileRegistry {
                 Profile::Save | Profile::UltraSave => "power-saver",
                 Profile::Custom => "balanced",
             };
+            on_progress(0, 1, &format!("Setting PPD → {}...", ppd_target));
             match execute_command("powerprofilesctl", &["set", ppd_target]) {
                 Ok(_) => {
                     daemon_applied = true;
@@ -298,21 +375,44 @@ impl ProfileRegistry {
         report.skipped.extend(sysfs_report.skipped);
         report.warnings.extend(sysfs_report.warnings);
 
-        if steps.is_empty() {
+        let total = steps.len();
+        if total == 0 {
+            on_progress(1, 1, "Done");
             return Ok(report);
         }
 
         let mut script = String::new();
         for (idx, step) in steps.iter().enumerate() {
             script.push_str(&format!(
-                "if ( {} ) >/dev/null 2>&1; then echo \"__PWRAXIOM_OK__:{}\"; else echo \"__PWRAXIOM_FAIL__:{}\"; fi\n",
-                step.command, idx, idx
+                "echo \"__PWRAXIOM_START__:{idx}\"\nerr=\"$( {{ {cmd}; }} 2>&1 )\"\nrc=$?\nif [ \"$rc\" -eq 0 ]; then echo \"__PWRAXIOM_OK__:{idx}\"; else printf '__PWRAXIOM_ERR__:%s:%s\\n' '{idx}' \"$(printf '%s' \"$err\" | tr '\\n' ' ' | cut -c1-240)\"; fi\n",
+                idx = idx,
+                cmd = step.command,
+            ));
+        }
+        let reapply_state = crate::config::ReapplyState {
+            profile,
+            custom: custom.clone().clamped(caps.cpu_count),
+        };
+        if let Ok(state_json) = serde_json::to_string(&reapply_state) {
+            script.push_str(&format!(
+                "mkdir -p /var/lib/pwraxiom 2>/dev/null; printf '%s\\n' {} > /var/lib/pwraxiom/reapply.json 2>/dev/null || true\n",
+                shell_quote(&state_json)
             ));
         }
 
+        let mut handle_line = |line: &str| {
+            if let Some(id_str) = line.strip_prefix("__PWRAXIOM_START__:") {
+                if let Ok(idx) = id_str.parse::<usize>() {
+                    if let Some(step) = steps.get(idx) {
+                        on_progress(idx + 1, total, &step.label);
+                    }
+                }
+            }
+        };
+
         let exec_res = match sudo_password {
-            Some(pwd) => execute_with_sudo(pwd, &script),
-            None => execute_privileged(&script),
+            Some(pwd) => execute_with_sudo_streaming(pwd, &script, &mut handle_line),
+            None => execute_privileged_streaming(&script, &mut handle_line),
         };
 
         let stdout = match exec_res {
@@ -331,6 +431,10 @@ impl ProfileRegistry {
                 ));
             }
             Err(err) => {
+                crate::backend::error_log::record(
+                    "Apply",
+                    &format!("Privileged apply failed: {}", err.message()),
+                );
                 if daemon_applied {
                     report.warnings.push(format!(
                         "Extra kernel tweaks skipped ({}). Profile was applied via power-profiles-daemon.",
@@ -342,18 +446,82 @@ impl ProfileRegistry {
             }
         };
 
+        let mut ok_indices: Vec<usize> = Vec::new();
+        let mut failed_reasons: std::collections::HashMap<usize, String> =
+            std::collections::HashMap::new();
+        let mut failed_indices: Vec<usize> = Vec::new();
         for line in stdout.lines() {
             if let Some(id_str) = line.strip_prefix("__PWRAXIOM_OK__:") {
                 if let Ok(idx) = id_str.parse::<usize>() {
-                    if let Some(step) = steps.get(idx) {
-                        report.applied.push(step.label.clone());
+                    ok_indices.push(idx);
+                }
+            } else if let Some(rest) = line.strip_prefix("__PWRAXIOM_ERR__:") {
+                if let Some((id_str, msg)) = rest.split_once(':') {
+                    if let Ok(idx) = id_str.parse::<usize>() {
+                        failed_reasons.insert(idx, msg.trim().to_string());
+                        failed_indices.push(idx);
                     }
                 }
             } else if let Some(id_str) = line.strip_prefix("__PWRAXIOM_FAIL__:") {
                 if let Ok(idx) = id_str.parse::<usize>() {
-                    if let Some(step) = steps.get(idx) {
-                        report.failed.push(step.label.clone());
-                    }
+                    failed_indices.push(idx);
+                }
+            }
+        }
+        failed_indices.sort_unstable();
+        failed_indices.dedup();
+
+        let mut failed_subsystems = std::collections::HashSet::new();
+        let mut skipped_subsystems = std::collections::HashSet::new();
+        for idx in ok_indices {
+            if let Some(step) = steps.get(idx) {
+                report.applied.push(step.label.clone());
+                if step.subsystem == "Undervolt (MSR)" {
+                    let _ = crate::config::save_msr_status("available");
+                }
+                if step.subsystem == "PCIe ASPM" {
+                    let _ = crate::config::save_aspm_status("available");
+                }
+            }
+        }
+        for idx in failed_indices {
+            if let Some(step) = steps.get(idx) {
+                let cleaned_reason = failed_reasons
+                    .get(&idx)
+                    .map(|r| clean_shell_error(r))
+                    .filter(|r| !r.is_empty());
+                let lowered = cleaned_reason
+                    .as_deref()
+                    .map(|r| r.to_lowercase())
+                    .unwrap_or_default();
+                if step.subsystem == "PCIe ASPM" && is_aspm_unsupported_error(&lowered) {
+                    let _ = crate::config::save_aspm_status("unsupported");
+                    skipped_subsystems.insert(step.subsystem.clone());
+                    report.skipped.push(format!(
+                        "{} — firmware/kernel rejected the policy change ({}); control marked unsupported",
+                        step.label,
+                        cleaned_reason.unwrap_or_else(|| "I/O error".to_string())
+                    ));
+                    continue;
+                }
+                failed_subsystems.insert(step.subsystem.clone());
+                let entry = match cleaned_reason {
+                    Some(r) => format!("{} — {}", step.label, r),
+                    None => step.label.clone(),
+                };
+                crate::backend::error_log::record("Apply", &entry);
+                report.failed.push(entry);
+                if step.subsystem == "Undervolt (MSR)" {
+                    let status = if lowered.contains("lock")
+                        || lowered.contains("did not stick")
+                        || lowered.contains("bios")
+                        || lowered.contains("eio")
+                    {
+                        "locked"
+                    } else {
+                        "unsupported"
+                    };
+                    let _ = crate::config::save_msr_status(status);
                 }
             }
         }
@@ -365,37 +533,75 @@ impl ProfileRegistry {
             )));
         }
 
-        // Readback verification of key kernel parameters after applying.
-        let verify_gov = read_sys("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
-        let verify_epp = read_sys("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference");
-        let verify_aspm = read_active_aspm();
-        report.warnings.push(format!(
-            "Verified state: governor={}, epp={}, aspm={}",
-            verify_gov, verify_epp, verify_aspm
-        ));
+        for item in verify_profile(profile, &caps, custom, daemon_applied) {
+            match item.status {
+                VerifyStatus::Ok => {
+                    report
+                        .verified
+                        .push(format!("{} — {}", item.subsystem, item.actual));
+                }
+                VerifyStatus::Mismatch(detail) => {
+                    if failed_subsystems.contains(&item.subsystem)
+                        || skipped_subsystems.contains(&item.subsystem)
+                    {
+                        continue;
+                    }
+                    let line = format!(
+                        "Verification failed: {} — expected {}, got {}{}",
+                        item.subsystem,
+                        item.expected,
+                        item.actual,
+                        if detail.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", detail)
+                        }
+                    );
+                    crate::backend::error_log::record("Verify", &line);
+                    report.failed.push(line);
+                }
+                VerifyStatus::Skipped(_) => {}
+            }
+        }
 
         Ok(report)
     }
 
     /// Restores the saved baseline sysfs snapshot created before the first profile change.
     pub fn restore_baseline(sudo_password: Option<&str>) -> Result<ApplyReport, ApplyError> {
-        let baseline = crate::backend::snapshot::load().ok_or_else(|| {
-            ApplyError::Failed("No baseline snapshot found yet. Apply a profile first to capture one.".to_string())
-        })?;
+        let baseline = match crate::backend::snapshot::load() {
+            Some(b) => b,
+            None => {
+                let msg = "No baseline snapshot found yet. Apply a profile first to capture one.";
+                crate::backend::error_log::record("Restore", msg);
+                return Err(ApplyError::Failed(msg.to_string()));
+            }
+        };
         let script = crate::backend::snapshot::build_restore_script(&baseline);
         let exec_res = match sudo_password {
             Some(pwd) => execute_with_sudo(pwd, &script),
             None => execute_privileged(&script),
         };
         match exec_res {
-            Ok(_) => Ok(ApplyReport {
-                applied: vec!["Restored initial system baseline snapshot".to_string()],
-                ..Default::default()
-            }),
+            Ok(_) => {
+                if let Some(ref ppd) = baseline.ppd_profile {
+                    let _ = execute_command("powerprofilesctl", &["set", ppd]);
+                }
+                Ok(ApplyReport {
+                    applied: vec!["Restored initial system baseline snapshot".to_string()],
+                    ..Default::default()
+                })
+            }
             Err(ExecError::NoPolkitAgent) => Err(ApplyError::NeedsSudoPassword(
                 "No Polkit authentication agent is running. Enter your sudo password once to restore the baseline.".to_string(),
             )),
-            Err(e) => Err(ApplyError::Failed(e.message())),
+            Err(e) => {
+                crate::backend::error_log::record(
+                    "Restore",
+                    &format!("Baseline restore failed: {}", e.message()),
+                );
+                Err(ApplyError::Failed(e.message()))
+            }
         }
     }
 }
@@ -414,6 +620,23 @@ fn build_profile_steps(
     caps: &HardwareCapabilities,
     daemon_applied: bool,
     custom_raw: &CustomConfig,
+) -> (Vec<Step>, ApplyReport) {
+    let aspm_unsupported = crate::config::load_aspm_status().as_deref() == Some("unsupported");
+    build_profile_steps_impl(
+        profile,
+        caps,
+        daemon_applied,
+        custom_raw,
+        aspm_unsupported,
+    )
+}
+
+fn build_profile_steps_impl(
+    profile: Profile,
+    caps: &HardwareCapabilities,
+    daemon_applied: bool,
+    custom_raw: &CustomConfig,
+    aspm_unsupported: bool,
 ) -> (Vec<Step>, ApplyReport) {
     let mut steps = Vec::new();
     let mut report = ApplyReport::default();
@@ -497,6 +720,7 @@ fn build_profile_steps(
 
     // 1. CPU Core lifecycle (keep all online unless Custom Setup or UltraSave caps them safely).
     if caps.cpu_count > 1
+        && caps.has_cores_online
         && (!daemon_applied || profile == Profile::Custom || profile == Profile::UltraSave)
     {
         if target_cores == 0 || target_cores >= caps.cpu_count {
@@ -505,15 +729,15 @@ fn build_profile_steps(
                 subsystem: "CPU Cores".to_string(),
                 current: format!("{} total", caps.cpu_count),
                 target: format!("{} online", caps.cpu_count),
-                command: "for f in /sys/devices/system/cpu/cpu[0-9]*/online; do if [ -w \"$f\" ]; then echo 1 > \"$f\" || true; fi; done; true".to_string(),
+                command: "applied=0; for f in /sys/devices/system/cpu/cpu[0-9]*/online; do if [ -w \"$f\" ] && echo 1 > \"$f\" 2>/dev/null; then applied=1; fi; done; [ \"$applied\" -eq 1 ]".to_string(),
             });
         } else {
             let mut cmds = Vec::new();
             for i in 0..caps.cpu_count {
                 let val = if i < target_cores { 1 } else { 0 };
                 cmds.push(format!(
-                    "[ -w /sys/devices/system/cpu/cpu{}/online ] && echo {} > /sys/devices/system/cpu/cpu{}/online || true",
-                    i, val, i
+                    "f=/sys/devices/system/cpu/cpu{}/online; if [ -w \"$f\" ] && echo {} > \"$f\" 2>/dev/null; then applied=1; fi",
+                    i, val
                 ));
             }
             steps.push(Step {
@@ -521,7 +745,7 @@ fn build_profile_steps(
                 subsystem: "CPU Cores (Custom)".to_string(),
                 current: format!("{} total", caps.cpu_count),
                 target: format!("{} online", target_cores),
-                command: format!("{}; true", cmds.join("; ")),
+                command: format!("applied=0; {}; [ \"$applied\" -eq 1 ]", cmds.join("; ")),
             });
         }
     }
@@ -606,16 +830,15 @@ fn build_profile_steps(
 
     // 3. CPU Max Frequency Cap (major battery saver on Save / UltraSave / Custom).
     if caps.has_max_perf_pct {
-        let cur_pct = read_sys("/sys/devices/system/cpu/intel_pstate/max_perf_pct");
+        let path = crate::backend::hardware::max_perf_pct_path()
+            .unwrap_or("/sys/devices/system/cpu/intel_pstate/max_perf_pct");
+        let cur_pct = read_sys(path);
         steps.push(Step {
             label: format!("CPU max perf cap → {}%", target_freq_pct),
             subsystem: "CPU Max Perf".to_string(),
             current: format!("{}%", cur_pct),
             target: format!("{}%", target_freq_pct),
-            command: format!(
-                "echo {} > /sys/devices/system/cpu/intel_pstate/max_perf_pct",
-                target_freq_pct
-            ),
+            command: format!("echo {} > {}", target_freq_pct, path),
         });
     } else if let (Some(min_khz), Some(max_khz)) = (caps.cpu_min_freq_khz, caps.cpu_max_freq_khz) {
         let target_khz =
@@ -627,7 +850,7 @@ fn build_profile_steps(
             current: format!("{:.2} GHz", max_khz as f64 / 1_000_000.0),
             target: format!("{:.2} GHz", target_khz as f64 / 1_000_000.0),
             command: format!(
-                "for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq; do echo {} > \"$f\" || true; done; true",
+                "applied=0; for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_max_freq; do if [ -w \"$f\" ] && echo {} > \"$f\" 2>/dev/null; then applied=1; fi; done; [ \"$applied\" -eq 1 ]",
                 target_khz
             ),
         });
@@ -668,12 +891,48 @@ fn build_profile_steps(
         });
     }
 
-    // 5. Optional safe-bounded undervolt warning (Custom Setup only; never touches locked MSRs blindly).
+    // 5. Intel MSR undervolting (Custom Setup only; verified readback in the helper binary).
     if profile == Profile::Custom && custom.undervolt_mv < 0 {
-        report.warnings.push(format!(
-            "Undervolt request ({} mV) is only applied when BIOS MSR/undervolt interface is unlocked and supported (Intel Plundervolt lock protects most newer CPUs).",
-            custom.undervolt_mv
-        ));
+        let msr_blocked = matches!(
+            crate::config::load_msr_status().as_deref(),
+            Some("locked") | Some("unsupported")
+        );
+        if !caps.has_msr_undervolt {
+            report
+                .skipped
+                .push("Undervolt (MSR): Intel MSR device is not available".to_string());
+        } else if msr_blocked {
+            report.skipped.push(
+                "Undervolt (MSR): BIOS/MSR lock detected — skipping (run `sudo pwraxiom --msr-probe` to re-check)".to_string(),
+            );
+        } else {
+            let mv = custom
+                .undervolt_mv
+                .clamp(crate::backend::undervolt::MIN_UNDERVOLT_MV, 0);
+            let exe = std::env::current_exe()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| "/usr/local/bin/pwraxiom".to_string());
+            steps.push(Step {
+                label: format!("Intel undervolt (MSR 0x150) → {} mV", mv),
+                subsystem: "Undervolt (MSR)".to_string(),
+                current: "current OC mailbox offset".to_string(),
+                target: format!("{} mV", mv),
+                command: format!("{} --msr-undervolt {}", shell_quote(&exe), mv),
+            });
+        }
+    } else if caps.has_msr_undervolt
+        && crate::config::load_msr_status().as_deref() == Some("available")
+    {
+        let exe = std::env::current_exe()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|_| "/usr/local/bin/pwraxiom".to_string());
+        steps.push(Step {
+            label: "Intel undervolt reset → 0 mV".to_string(),
+            subsystem: "Undervolt (MSR)".to_string(),
+            current: "previously applied offset".to_string(),
+            target: "0 mV".to_string(),
+            command: format!("{} --msr-undervolt 0", shell_quote(&exe)),
+        });
     }
 
     // 6. Safe GPU Power / Frequency Control (never disables the active display GPU!).
@@ -686,15 +945,40 @@ fn build_profile_steps(
                 GpuMode::Balanced => 90,
                 GpuMode::HighPerformance => 100,
             };
-            let target_mhz = (min_mhz + ((max_mhz.saturating_sub(min_mhz)) * pct) / 100)
+            let computed_mhz = (min_mhz + ((max_mhz.saturating_sub(min_mhz)) * pct) / 100)
                 .clamp(min_mhz, max_mhz);
+            let target_mhz = if profile == Profile::Custom {
+                custom
+                    .intel_gpu_max_mhz
+                    .map(|mhz| mhz.clamp(min_mhz, max_mhz))
+                    .unwrap_or(computed_mhz)
+            } else {
+                computed_mhz
+            };
+            if profile == Profile::Custom {
+                let min_target = custom
+                    .intel_gpu_min_mhz
+                    .map(|mhz| mhz.clamp(min_mhz, max_mhz))
+                    .unwrap_or(min_mhz)
+                    .min(target_mhz);
+                steps.push(Step {
+                    label: format!("Intel iGPU min freq → {} MHz", min_target),
+                    subsystem: "Intel GPU Min Freq".to_string(),
+                    current: format!("min {} MHz", min_mhz),
+                    target: format!("{} MHz", min_target),
+                    command: format!(
+                        "applied=0; for f in /sys/class/drm/card*/gt_min_freq_mhz /sys/class/drm/card*/gt/gt0/rps_min_freq_mhz; do if [ -w \"$f\" ] && echo {} > \"$f\" 2>/dev/null; then applied=1; fi; done; [ \"$applied\" -eq 1 ]",
+                        min_target
+                    ),
+                });
+            }
             steps.push(Step {
                 label: format!("Intel iGPU max freq → {} MHz", target_mhz),
                 subsystem: "Intel GPU Freq".to_string(),
                 current: format!("max {} MHz", max_mhz),
                 target: format!("{} MHz", target_mhz),
                 command: format!(
-                    "for f in /sys/class/drm/card*/gt_max_freq_mhz; do [ -w \"$f\" ] && echo {} > \"$f\" || true; done; true",
+                    "applied=0; for f in /sys/class/drm/card*/gt_max_freq_mhz /sys/class/drm/card*/gt/gt0/rps_max_freq_mhz; do if [ -w \"$f\" ] && echo {} > \"$f\" 2>/dev/null; then applied=1; fi; done; [ \"$applied\" -eq 1 ]",
                     target_mhz
                 ),
             });
@@ -712,7 +996,7 @@ fn build_profile_steps(
             current: "auto".to_string(),
             target: level.to_string(),
             command: format!(
-                "for f in /sys/class/drm/card*/device/power_dpm_force_performance_level; do [ -w \"$f\" ] && echo {} > \"$f\" || true; done; true",
+                "applied=0; for f in /sys/class/drm/card*/device/power_dpm_force_performance_level; do if [ -w \"$f\" ] && echo {} > \"$f\" 2>/dev/null; then applied=1; fi; done; [ \"$applied\" -eq 1 ]",
                 level
             ),
         });
@@ -748,8 +1032,29 @@ fn build_profile_steps(
             subsystem: "NVIDIA Power Limit".to_string(),
             current: format!("{}–{} W", min_w, max_w),
             target: format!("{} W", target_w),
-            command: format!("nvidia-smi -pl {} >/dev/null 2>&1 || true; true", target_w),
+            command: format!(
+                "out=$(nvidia-smi -pl {target} 2>&1) || {{ printf '%s' \"$out\"; exit 1; }}; sleep 0.3; cur=$(nvidia-smi -q -d POWER 2>/dev/null | grep -m1 'Current Power Limit' | tr -s ' ' | cut -d' ' -f5 | cut -d. -f1); if [ \"$cur\" = \"{target}\" ]; then exit 0; fi; printf '%s' \"$out\"; if [ -n \"$out\" ]; then printf ' '; fi; printf 'current power limit is %s W' \"$cur\"; exit 1",
+                target = target_w
+            ),
         });
+    }
+    if profile == Profile::Custom && caps.has_nvidia_runtime_pm {
+        if let (Some(path), Some(auto)) = (
+            crate::backend::hardware::nvidia_power_control_path(),
+            custom.nvidia_autosuspend,
+        ) {
+            let target = if auto { "auto" } else { "on" };
+            steps.push(Step {
+                label: format!(
+                    "NVIDIA runtime power → {}",
+                    if auto { "auto suspend" } else { "always on" }
+                ),
+                subsystem: "NVIDIA Runtime PM".to_string(),
+                current: read_sys(&path),
+                target: target.to_string(),
+                command: format!("echo {} > {}", target, shell_quote(&path)),
+            });
+        }
     }
     if let Some(max_w) = caps.rapl_pl1_max_w {
         let target_w = if profile == Profile::Custom {
@@ -775,14 +1080,47 @@ fn build_profile_steps(
             current: format!("max {} W", max_w),
             target: format!("{} W", target_w),
             command: format!(
-                "for p in /sys/class/powercap/intel-rapl:*; do [ -f \"$p/name\" ] || continue; grep -q '^package' \"$p/name\" || continue; [ -w \"$p/constraint_0_power_limit_uw\" ] && echo {} > \"$p/constraint_0_power_limit_uw\" || true; done; true",
+                "applied=0; for p in /sys/class/powercap/intel-rapl:* /sys/class/powercap/intel-rapl/intel-rapl:*; do [ -f \"$p/name\" ] || continue; grep -q '^package' \"$p/name\" || continue; if [ -w \"$p/constraint_0_power_limit_uw\" ] && echo {} > \"$p/constraint_0_power_limit_uw\" 2>/dev/null; then applied=1; fi; done; [ \"$applied\" -eq 1 ]",
+                target_uw
+            ),
+        });
+    }
+
+    if let Some(max_w) = caps.rapl_pl2_max_w {
+        let target_w = if profile == Profile::Custom {
+            if let Some(w) = custom.rapl_pl2_w {
+                w.clamp(5, max_w)
+            } else {
+                max_w
+            }
+        } else {
+            let pct = match profile {
+                Profile::UltraSave => 45,
+                Profile::Save => 70,
+                Profile::Balanced => 100,
+                Profile::Performance => 100,
+                Profile::Custom => 100,
+            };
+            ((max_w * pct) / 100).clamp(5, max_w)
+        };
+        let target_uw = target_w as u64 * 1_000_000;
+        steps.push(Step {
+            label: format!("RAPL PL2 (short-term) → {} W", target_w),
+            subsystem: "CPU Power Limit (PL2)".to_string(),
+            current: format!("max {} W", max_w),
+            target: format!("{} W", target_w),
+            command: format!(
+                "applied=0; for p in /sys/class/powercap/intel-rapl:* /sys/class/powercap/intel-rapl/intel-rapl:*; do [ -f \"$p/name\" ] || continue; grep -q '^package' \"$p/name\" || continue; if [ -w \"$p/constraint_1_power_limit_uw\" ] && echo {} > \"$p/constraint_1_power_limit_uw\" 2>/dev/null; then applied=1; fi; done; [ \"$applied\" -eq 1 ]",
                 target_uw
             ),
         });
     }
 
     // 7. PCIe ASPM policy.
-    if caps.has_pcie_aspm && !caps.available_aspm_policies.is_empty() {
+    if caps.has_pcie_aspm
+        && !caps.available_aspm_policies.is_empty()
+        && !aspm_unsupported
+    {
         let aspm_opt = if profile == Profile::Custom {
             custom
                 .aspm_policy
@@ -849,33 +1187,37 @@ fn build_profile_steps(
             subsystem: "USB Power".to_string(),
             current: "default".to_string(),
             target: "auto (no HID)".to_string(),
-            command: "for d in /sys/bus/usb/devices/*; do [ -f \"$d/power/control\" ] || continue; if grep -qs \"^03$\" \"$d\"/*/bInterfaceClass; then continue; fi; echo auto > \"$d/power/control\" 2>/dev/null || true; done; true".to_string(),
+            command: "applied=0; for d in /sys/bus/usb/devices/*; do [ -f \"$d/power/control\" ] || continue; if grep -qs \"^03$\" \"$d\"/*/bInterfaceClass; then continue; fi; if echo auto > \"$d/power/control\" 2>/dev/null; then applied=1; fi; done; [ \"$applied\" -eq 1 ]".to_string(),
         });
     }
 
     // 11. Wi-Fi power save via `iw`.
-    if caps.has_iw {
+    if caps.has_iw && caps.has_wifi_device {
         let mode = if target_wifi { "on" } else { "off" };
+        let iw = shell_quote(crate::backend::hardware::iw_binary());
         steps.push(Step {
             label: format!("Wi-Fi power save → {}", mode),
             subsystem: "Wi-Fi Power".to_string(),
             current: "auto".to_string(),
             target: mode.to_string(),
             command: format!(
-                "for iface in $(iw dev 2>/dev/null | awk '$1==\"Interface\"{{print $2}}'); do iw dev \"$iface\" set power_save {} 2>/dev/null || true; done; true",
-                mode
+                "applied=0; for iface in $({iw} dev 2>/dev/null | awk '$1==\"Interface\"{{print $2}}'); do if {iw} dev \"$iface\" set power_save {mode} 2>/dev/null; then applied=1; fi; done; [ \"$applied\" -eq 1 ]",
+                iw = iw,
+                mode = mode
             ),
         });
     }
 
     // 12. VM dirty writeback interval.
-    steps.push(Step {
-        label: format!("VM dirty writeback → {} cs", target_wb),
-        subsystem: "VM Writeback".to_string(),
-        current: read_sys("/proc/sys/vm/dirty_writeback_centisecs"),
-        target: format!("{} cs", target_wb),
-        command: format!("echo {} > /proc/sys/vm/dirty_writeback_centisecs", target_wb),
-    });
+    if caps.has_writeback {
+        steps.push(Step {
+            label: format!("VM dirty writeback → {} cs", target_wb),
+            subsystem: "VM Writeback".to_string(),
+            current: read_sys("/proc/sys/vm/dirty_writeback_centisecs"),
+            target: format!("{} cs", target_wb),
+            command: format!("echo {} > /proc/sys/vm/dirty_writeback_centisecs", target_wb),
+        });
+    }
 
     // 13. NMI watchdog.
     if caps.has_nmi_watchdog {
@@ -891,39 +1233,58 @@ fn build_profile_steps(
 
     // 14. Custom VM swappiness & min_perf_pct (when Custom profile is applied).
     if profile == Profile::Custom {
-        steps.push(Step {
-            label: format!("VM swappiness → {}", custom.swappiness),
-            subsystem: "VM Swappiness".to_string(),
-            current: read_sys("/proc/sys/vm/swappiness"),
-            target: format!("{}", custom.swappiness),
-            command: format!("echo {} > /proc/sys/vm/swappiness", custom.swappiness),
-        });
-        if std::path::Path::new("/sys/devices/system/cpu/intel_pstate/min_perf_pct").exists() {
+        if caps.has_swappiness {
+            steps.push(Step {
+                label: format!("VM swappiness → {}", custom.swappiness),
+                subsystem: "VM Swappiness".to_string(),
+                current: read_sys("/proc/sys/vm/swappiness"),
+                target: format!("{}", custom.swappiness),
+                command: format!("echo {} > /proc/sys/vm/swappiness", custom.swappiness),
+            });
+        }
+        if let Some(min_path) = crate::backend::hardware::min_perf_pct_path() {
             steps.push(Step {
                 label: format!("CPU min perf floor → {}%", custom.min_freq_pct),
                 subsystem: "CPU Min Freq".to_string(),
-                current: format!(
-                    "{}%",
-                    read_sys("/sys/devices/system/cpu/intel_pstate/min_perf_pct")
-                ),
+                current: format!("{}%", read_sys(min_path)),
                 target: format!("{}%", custom.min_freq_pct),
-                command: format!(
-                    "echo {} > /sys/devices/system/cpu/intel_pstate/min_perf_pct",
-                    custom.min_freq_pct
-                ),
+                command: format!("echo {} > {}", custom.min_freq_pct, min_path),
             });
         }
         if caps.has_charge_limit {
             if let Some(limit) = custom.battery_charge_limit_pct {
+                let current = crate::backend::hardware::current_battery_charge_limit()
+                    .map(|v| format!("{}%", v))
+                    .unwrap_or_else(|| "auto".to_string());
+                let (target, command) = if caps.charge_limit_conservation {
+                    let mode = if limit < 100 { 1 } else { 0 };
+                    let target = if mode == 1 {
+                        "60% (Conservation Mode)".to_string()
+                    } else {
+                        "100%".to_string()
+                    };
+                    (
+                        target,
+                        format!(
+                            "applied=0; for f in /sys/bus/platform/drivers/ideapad_acpi/*/conservation_mode /sys/bus/platform/devices/VPC2004:*/conservation_mode; do if [ -w \"$f\" ] && echo {} > \"$f\" 2>/dev/null; then applied=1; fi; done; [ \"$applied\" -eq 1 ]",
+                            mode
+                        ),
+                    )
+                } else {
+                    (
+                        format!("{}%", limit),
+                        format!(
+                            "applied=0; for f in /sys/class/power_supply/BAT*/charge_control_end_threshold; do if [ -w \"$f\" ] && echo {} > \"$f\" 2>/dev/null; then applied=1; fi; done; [ \"$applied\" -eq 1 ]",
+                            limit
+                        ),
+                    )
+                };
                 steps.push(Step {
-                    label: format!("Battery charge limit → {}%", limit),
+                    label: format!("Battery charge limit → {}", target),
                     subsystem: "Battery Charge Limit".to_string(),
-                    current: "auto".to_string(),
-                    target: format!("{}%", limit),
-                    command: format!(
-                        "for f in /sys/class/power_supply/BAT*/charge_control_end_threshold; do [ -w \"$f\" ] && echo {} > \"$f\" || true; done; true",
-                        limit
-                    ),
+                    current,
+                    target,
+                    command,
                 });
             }
         }
@@ -935,9 +1296,45 @@ fn build_profile_steps(
                     current: read_sys("/sys/devices/system/cpu/cpu0/power/energy_perf_bias"),
                     target: epb.to_string(),
                     command: format!(
-                        "for f in /sys/devices/system/cpu/cpu*/power/energy_perf_bias; do [ -w \"$f\" ] && echo {} > \"$f\" || true; done; true",
+                        "applied=0; for f in /sys/devices/system/cpu/cpu*/power/energy_perf_bias; do if [ -w \"$f\" ] && echo {} > \"$f\" 2>/dev/null; then applied=1; fi; done; [ \"$applied\" -eq 1 ]",
                         epb
                     ),
+                });
+            }
+        }
+        if caps.has_hwp_dynamic_boost {
+            if let (Some(path), Some(on)) = (
+                crate::backend::hardware::intel_pstate_toggle_path("hwp_dynamic_boost"),
+                custom.hwp_dynamic_boost,
+            ) {
+                let target = if on { "1" } else { "0" };
+                steps.push(Step {
+                    label: format!(
+                        "HWP dynamic boost → {}",
+                        if on { "enabled" } else { "disabled" }
+                    ),
+                    subsystem: "HWP Dynamic Boost".to_string(),
+                    current: read_sys(&path),
+                    target: target.to_string(),
+                    command: format!("echo {} > {}", target, shell_quote(&path)),
+                });
+            }
+        }
+        if caps.has_intel_energy_efficiency {
+            if let (Some(path), Some(on)) = (
+                crate::backend::hardware::intel_pstate_toggle_path("energy_efficiency"),
+                custom.intel_energy_efficiency,
+            ) {
+                let target = if on { "1" } else { "0" };
+                steps.push(Step {
+                    label: format!(
+                        "Intel energy efficiency → {}",
+                        if on { "enabled" } else { "disabled" }
+                    ),
+                    subsystem: "Energy Efficiency".to_string(),
+                    current: read_sys(&path),
+                    target: target.to_string(),
+                    command: format!("echo {} > {}", target, shell_quote(&path)),
                 });
             }
         }
@@ -952,7 +1349,7 @@ fn build_profile_steps(
                 current: "auto".to_string(),
                 target: sched.to_string(),
                 command: format!(
-                    "for f in /sys/block/sd*/queue/scheduler /sys/block/nvme*/queue/scheduler; do [ -w \"$f\" ] && echo {} > \"$f\" || true; done; true",
+                    "applied=0; for f in /sys/block/sd*/queue/scheduler /sys/block/nvme*/queue/scheduler /sys/block/vd*/queue/scheduler; do if [ -w \"$f\" ] && echo {} > \"$f\" 2>/dev/null; then applied=1; fi; done; [ \"$applied\" -eq 1 ]",
                     sched
                 ),
             });
@@ -960,6 +1357,971 @@ fn build_profile_steps(
     }
 
     (steps, report)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyStatus {
+    Ok,
+    Mismatch(String),
+    Skipped(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifyItem {
+    pub subsystem: String,
+    pub expected: String,
+    pub actual: String,
+    pub status: VerifyStatus,
+}
+
+fn read_trim(path: &str) -> Option<String> {
+    fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_first_io_scheduler() -> Option<String> {
+    let entries = fs::read_dir("/sys/block").ok()?;
+    let mut names: Vec<String> = entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n.starts_with("sd") || n.starts_with("nvme") || n.starts_with("vd"))
+        .collect();
+    names.sort();
+    for name in names {
+        if let Some(raw) = read_trim(&format!("/sys/block/{}/queue/scheduler", name)) {
+            for tok in raw.split_whitespace() {
+                if tok.starts_with('[') && tok.ends_with(']') {
+                    return Some(tok.trim_matches(|c| c == '[' || c == ']').to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_intel_gpu_max_mhz() -> Option<u32> {
+    let entries = fs::read_dir("/sys/class/drm").ok()?;
+    let mut dirs: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    dirs.sort();
+    for dir in dirs {
+        for candidate in [
+            dir.join("gt_max_freq_mhz"),
+            dir.join("gt/gt0/rps_max_freq_mhz"),
+        ] {
+            if let Ok(raw) = fs::read_to_string(&candidate) {
+                if let Ok(v) = raw.trim().parse::<u32>() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_intel_gpu_min_mhz() -> Option<u32> {
+    let entries = fs::read_dir("/sys/class/drm").ok()?;
+    let mut dirs: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    dirs.sort();
+    for dir in dirs {
+        for candidate in [
+            dir.join("gt_min_freq_mhz"),
+            dir.join("gt/gt0/rps_min_freq_mhz"),
+        ] {
+            if let Ok(raw) = fs::read_to_string(&candidate) {
+                if let Ok(v) = raw.trim().parse::<u32>() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn read_amd_gpu_level() -> Option<String> {
+    let entries = fs::read_dir("/sys/class/drm").ok()?;
+    let mut dirs: Vec<std::path::PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    dirs.sort();
+    for dir in dirs {
+        if let Some(v) = read_trim(
+            &dir.join("device/power_dpm_force_performance_level")
+                .to_string_lossy(),
+        ) {
+            return Some(v);
+        }
+    }
+    None
+}
+
+fn read_rapl_constraint_uw(index: u8) -> Option<u64> {
+    let file = format!("constraint_{}_power_limit_uw", index);
+    for (p, name) in crate::backend::hardware::powercap_entries() {
+        if !name.to_lowercase().starts_with("package") {
+            continue;
+        }
+        if let Some(raw) = read_trim(&p.join(&file).to_string_lossy()) {
+            if let Ok(uw) = raw.parse::<u64>() {
+                return Some(uw);
+            }
+        }
+    }
+    None
+}
+
+fn read_rapl_pl1_uw() -> Option<u64> {
+    read_rapl_constraint_uw(0)
+}
+
+fn read_rapl_pl2_uw() -> Option<u64> {
+    read_rapl_constraint_uw(1)
+}
+
+fn read_all_sata_policies() -> Vec<String> {
+    let Ok(entries) = fs::read_dir("/sys/class/scsi_host") else {
+        return Vec::new();
+    };
+    let mut hosts: Vec<String> = entries
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .collect();
+    hosts.sort();
+    let mut out = Vec::new();
+    for host in hosts {
+        if let Some(v) = read_trim(&format!(
+            "/sys/class/scsi_host/{}/link_power_management_policy",
+            host
+        )) {
+            out.push(v);
+        }
+    }
+    out
+}
+
+fn evaluate_sata_policies(target: &str, policies: &[String]) -> VerifyItem {
+    let matching = policies.iter().filter(|p| p.as_str() == target).count();
+    let actual = if policies.is_empty() {
+        "unreadable".to_string()
+    } else if matching > 0 {
+        format!("{} ({}/{} hosts)", target, matching, policies.len())
+    } else {
+        let mut unique: Vec<&str> = policies.iter().map(|s| s.as_str()).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        format!("{} (0/{} hosts)", unique.join("/"), policies.len())
+    };
+    if matching > 0 {
+        VerifyItem {
+            subsystem: "SATA ALPM".to_string(),
+            expected: target.to_string(),
+            actual,
+            status: VerifyStatus::Ok,
+        }
+    } else {
+        VerifyItem {
+            subsystem: "SATA ALPM".to_string(),
+            expected: target.to_string(),
+            actual,
+            status: if policies.is_empty() {
+                VerifyStatus::Mismatch("could not read SATA ALPM policy".to_string())
+            } else {
+                VerifyStatus::Mismatch(String::new())
+            },
+        }
+    }
+}
+
+fn read_wifi_power_save() -> Option<String> {
+    let iw = crate::backend::hardware::iw_binary();
+    let out = std::process::Command::new(iw).arg("dev").output().ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let iface = text.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("Interface ")
+            .map(|s| s.trim().to_string())
+    })?;
+    let out = std::process::Command::new(iw)
+        .args(["dev", &iface, "get", "power_save"])
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    if text.contains("off") {
+        Some("off".to_string())
+    } else if text.contains("on") {
+        Some("on".to_string())
+    } else {
+        None
+    }
+}
+
+fn count_usb_autosuspend() -> usize {
+    let Ok(entries) = fs::read_dir("/sys/bus/usb/devices") else {
+        return 0;
+    };
+    let mut count = 0;
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if read_trim(&dir.join("power/control").to_string_lossy()).as_deref() != Some("auto") {
+            continue;
+        }
+        let mut hid = false;
+        if let Ok(sub) = fs::read_dir(&dir) {
+            for s in sub.flatten() {
+                if let Some(class) =
+                    read_trim(&s.path().join("bInterfaceClass").to_string_lossy())
+                {
+                    if class == "03" {
+                        hid = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !hid {
+            count += 1;
+        }
+    }
+    count
+}
+
+fn count_online_cpus() -> Option<usize> {
+    let entries = fs::read_dir("/sys/devices/system/cpu").ok()?;
+    let mut count = 0;
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        let Some(rest) = name.strip_prefix("cpu") else {
+            continue;
+        };
+        if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let online = entry.path().join("online");
+        if online.exists() {
+            if read_trim(&online.to_string_lossy()).as_deref() == Some("1") {
+                count += 1;
+            }
+        } else {
+            count += 1;
+        }
+    }
+    Some(count)
+}
+
+fn cmp_text(subsystem: &str, expected: &str, actual: Option<String>) -> VerifyItem {
+    match actual {
+        Some(a) if a.trim() == expected.trim() => VerifyItem {
+            subsystem: subsystem.to_string(),
+            expected: expected.to_string(),
+            actual: a,
+            status: VerifyStatus::Ok,
+        },
+        Some(a) => VerifyItem {
+            subsystem: subsystem.to_string(),
+            expected: expected.to_string(),
+            actual: a,
+            status: VerifyStatus::Mismatch(String::new()),
+        },
+        None => VerifyItem {
+            subsystem: subsystem.to_string(),
+            expected: expected.to_string(),
+            actual: "unreadable".to_string(),
+            status: VerifyStatus::Mismatch("could not read current value".to_string()),
+        },
+    }
+}
+
+fn cmp_u64(subsystem: &str, expected: u64, actual: Option<u64>, unit: &str) -> VerifyItem {
+    let expected_text = format!("{}{}", expected, unit);
+    match actual {
+        Some(a) if a == expected => VerifyItem {
+            subsystem: subsystem.to_string(),
+            expected: expected_text,
+            actual: format!("{}{}", a, unit),
+            status: VerifyStatus::Ok,
+        },
+        Some(a) => VerifyItem {
+            subsystem: subsystem.to_string(),
+            expected: expected_text,
+            actual: format!("{}{}", a, unit),
+            status: VerifyStatus::Mismatch(String::new()),
+        },
+        None => VerifyItem {
+            subsystem: subsystem.to_string(),
+            expected: expected_text,
+            actual: "unreadable".to_string(),
+            status: VerifyStatus::Mismatch("could not read current value".to_string()),
+        },
+    }
+}
+
+/// Reads back the kernel/hardware state after a profile is applied and compares
+/// every control with the intended target. Items that cannot be checked on the
+/// current hardware are skipped rather than reported as failures.
+pub fn verify_profile(
+    profile: Profile,
+    caps: &HardwareCapabilities,
+    custom_raw: &CustomConfig,
+    daemon_applied: bool,
+) -> Vec<VerifyItem> {
+    let custom = custom_raw.clone().clamped(caps.cpu_count);
+    let mut items = Vec::new();
+
+    let is_active_pstate = matches!(
+        caps.scaling_driver.as_deref(),
+        Some("intel_pstate") | Some("amd-pstate-epp")
+    ) || caps.has_intel_pstate;
+
+    let (target_freq_pct, target_turbo, target_cores, target_gpu, target_sata, target_usb, target_audio, target_wifi, target_wb, target_nmi) =
+        match profile {
+            Profile::UltraSave => (
+                45u8,
+                false,
+                if caps.cpu_count >= 4 {
+                    (caps.cpu_count / 2).max(2)
+                } else {
+                    0usize
+                },
+                GpuMode::LowPower,
+                "min_power",
+                true,
+                true,
+                true,
+                6000u32,
+                false,
+            ),
+            Profile::Save => (
+                75u8,
+                true,
+                0usize,
+                GpuMode::LowPower,
+                "min_power",
+                true,
+                true,
+                true,
+                3000u32,
+                true,
+            ),
+            Profile::Balanced => (
+                100u8,
+                true,
+                0usize,
+                GpuMode::Balanced,
+                "med_power_with_dipm",
+                false,
+                true,
+                false,
+                1500u32,
+                true,
+            ),
+            Profile::Performance => (
+                100u8,
+                true,
+                0usize,
+                GpuMode::HighPerformance,
+                "max_performance",
+                false,
+                false,
+                false,
+                500u32,
+                true,
+            ),
+            Profile::Custom => (
+                custom.max_freq_pct,
+                custom.turbo_enabled,
+                custom.max_online_cores,
+                custom.gpu_mode,
+                custom.sata_alpm.as_str(),
+                custom.usb_autosuspend,
+                custom.audio_power_save,
+                custom.wifi_power_save,
+                custom.dirty_writeback_cs,
+                custom.nmi_watchdog,
+            ),
+        };
+
+    if daemon_applied {
+        let target = match profile {
+            Profile::Performance => "performance",
+            Profile::Balanced => "balanced",
+            Profile::Save | Profile::UltraSave => "power-saver",
+            Profile::Custom => "balanced",
+        };
+        let actual = execute_command("powerprofilesctl", &["get"])
+            .ok()
+            .map(|s| s.trim().to_string());
+        items.push(cmp_text("Power Daemon (PPD)", target, actual));
+    }
+
+    if caps.cpu_count > 1
+        && caps.has_cores_online
+        && (!daemon_applied || profile == Profile::Custom || profile == Profile::UltraSave)
+    {
+        let expected_cores = if target_cores == 0 || target_cores >= caps.cpu_count {
+            caps.cpu_count
+        } else {
+            target_cores
+        };
+        let actual = count_online_cpus();
+        let subsystem = if target_cores == 0 || target_cores >= caps.cpu_count {
+            "CPU Cores"
+        } else {
+            "CPU Cores (Custom)"
+        };
+        items.push(cmp_u64(subsystem, expected_cores as u64, actual.map(|c| c as u64), " online"));
+    }
+
+    if !daemon_applied || profile == Profile::Custom {
+        let gov_opt = if profile == Profile::Custom {
+            custom
+                .governor
+                .as_deref()
+                .filter(|g| caps.available_governors.iter().any(|a| a == g))
+        } else {
+            let prefs: &[&str] = match profile {
+                Profile::Performance => &["performance", "schedutil", "ondemand"],
+                Profile::Balanced => {
+                    if is_active_pstate {
+                        &["powersave", "schedutil", "ondemand"]
+                    } else {
+                        &["schedutil", "ondemand", "conservative", "powersave"]
+                    }
+                }
+                Profile::Save => {
+                    if is_active_pstate {
+                        &["powersave", "conservative", "schedutil"]
+                    } else {
+                        &["conservative", "powersave", "schedutil"]
+                    }
+                }
+                Profile::UltraSave => &["powersave", "conservative"],
+                Profile::Custom => &[],
+            };
+            pick_first(&caps.available_governors, prefs)
+        };
+        if let Some(gov) = gov_opt {
+            let actual = read_trim("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor");
+            items.push(cmp_text("CPU Governor", gov, actual));
+        }
+
+        let skip_epp_for_intel_perf = caps.has_intel_pstate
+            && (profile == Profile::Performance || gov_opt == Some("performance"));
+        if !caps.available_epp.is_empty() && !skip_epp_for_intel_perf {
+            let epp_opt = if profile == Profile::Custom {
+                custom
+                    .epp
+                    .as_deref()
+                    .filter(|e| caps.available_epp.iter().any(|a| a == e))
+            } else {
+                let prefs: &[&str] = match profile {
+                    Profile::Balanced => &["balance_performance", "default"],
+                    Profile::Save => &["balance_power", "power"],
+                    Profile::UltraSave => &["power", "balance_power"],
+                    _ => &["performance", "balance_performance"],
+                };
+                pick_first(&caps.available_epp, prefs)
+            };
+            if let Some(epp) = epp_opt {
+                let actual = read_trim(
+                    "/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference",
+                );
+                items.push(cmp_text("CPU EPP", epp, actual));
+            }
+        }
+    }
+
+    if caps.has_max_perf_pct {
+        let path = crate::backend::hardware::max_perf_pct_path()
+            .unwrap_or("/sys/devices/system/cpu/intel_pstate/max_perf_pct");
+        let actual = read_trim(path).and_then(|v| v.parse::<u64>().ok());
+        items.push(cmp_u64(
+            "CPU Max Perf",
+            target_freq_pct as u64,
+            actual,
+            "%",
+        ));
+    } else if let (Some(min_khz), Some(max_khz)) = (caps.cpu_min_freq_khz, caps.cpu_max_freq_khz) {
+        let target_khz =
+            min_khz + ((max_khz.saturating_sub(min_khz)) * target_freq_pct as u64) / 100;
+        let target_khz = target_khz.clamp(min_khz, max_khz);
+        let actual = read_trim("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq")
+            .and_then(|v| v.parse::<u64>().ok());
+        items.push(cmp_u64("CPU Max Freq", target_khz, actual, " kHz"));
+    }
+
+    if caps.has_intel_no_turbo {
+        let actual_raw = read_trim("/sys/devices/system/cpu/intel_pstate/no_turbo");
+        let actual = actual_raw.map(|raw| match raw.as_str() {
+            "0" => "enabled".to_string(),
+            "1" => "disabled".to_string(),
+            other => other.to_string(),
+        });
+        let expected = if target_turbo { "enabled" } else { "disabled" };
+        items.push(cmp_text("CPU Turbo Boost", expected, actual));
+    } else if caps.has_cpufreq_boost {
+        let actual_raw = read_trim("/sys/devices/system/cpu/cpufreq/boost");
+        let actual = actual_raw.map(|raw| match raw.as_str() {
+            "1" => "enabled".to_string(),
+            "0" => "disabled".to_string(),
+            other => other.to_string(),
+        });
+        let expected = if target_turbo { "enabled" } else { "disabled" };
+        items.push(cmp_text("CPU Boost", expected, actual));
+    }
+
+    let msr_blocked = matches!(
+        crate::config::load_msr_status().as_deref(),
+        Some("locked") | Some("unsupported")
+    );
+    let expect_undervolt = if profile == Profile::Custom
+        && custom.undervolt_mv < 0
+        && caps.has_msr_undervolt
+        && !msr_blocked
+    {
+        Some(
+            custom
+                .undervolt_mv
+                .clamp(crate::backend::undervolt::MIN_UNDERVOLT_MV, 0),
+        )
+    } else if caps.has_msr_undervolt
+        && crate::config::load_msr_status().as_deref() == Some("available")
+    {
+        Some(0)
+    } else {
+        None
+    };
+    if profile == Profile::Custom
+        && custom.undervolt_mv < 0
+        && caps.has_msr_undervolt
+        && msr_blocked
+    {
+        items.push(VerifyItem {
+            subsystem: "Undervolt (MSR)".to_string(),
+            expected: format!("{} mV", custom.undervolt_mv),
+            actual: "BIOS/MSR locked".to_string(),
+            status: VerifyStatus::Skipped(
+                "MSR 0x150 is locked/unsupported by BIOS; undervolt was not applied".to_string(),
+            ),
+        });
+    }
+    if let Some(mv) = expect_undervolt {
+        let expected = format!("{} mV", mv);
+        let item = match crate::backend::undervolt::read_offsets() {
+            Ok((core, cache)) => {
+                let actual = format!("core {} mV / cache {} mV", core, cache);
+                if core == mv && cache == mv {
+                    VerifyItem {
+                        subsystem: "Undervolt (MSR)".to_string(),
+                        expected,
+                        actual,
+                        status: VerifyStatus::Ok,
+                    }
+                } else {
+                    VerifyItem {
+                        subsystem: "Undervolt (MSR)".to_string(),
+                        expected,
+                        actual,
+                        status: VerifyStatus::Mismatch(
+                            "MSR readback does not match requested offset".to_string(),
+                        ),
+                    }
+                }
+            }
+            Err(crate::backend::undervolt::MsrError::Permission(_))
+            | Err(crate::backend::undervolt::MsrError::NoDevice(_)) => VerifyItem {
+                subsystem: "Undervolt (MSR)".to_string(),
+                expected,
+                actual: "requires root".to_string(),
+                status: VerifyStatus::Skipped("root privileges required to read MSR".to_string()),
+            },
+            Err(err) => VerifyItem {
+                subsystem: "Undervolt (MSR)".to_string(),
+                expected,
+                actual: "unavailable".to_string(),
+                status: VerifyStatus::Mismatch(err.to_string()),
+            },
+        };
+        items.push(item);
+    }
+
+    if caps.has_intel_gpu_freq {
+        if let (Some(min_mhz), Some(max_mhz)) = (caps.intel_gpu_min_mhz, caps.intel_gpu_max_mhz) {
+            let pct = match target_gpu {
+                GpuMode::LowPower => {
+                    if profile == Profile::UltraSave {
+                        45
+                    } else {
+                        65
+                    }
+                }
+                GpuMode::Balanced => 90,
+                GpuMode::HighPerformance => 100,
+            };
+            let computed_mhz = (min_mhz + ((max_mhz.saturating_sub(min_mhz)) * pct) / 100)
+                .clamp(min_mhz, max_mhz);
+            let target_mhz = if profile == Profile::Custom {
+                custom
+                    .intel_gpu_max_mhz
+                    .map(|mhz| mhz.clamp(min_mhz, max_mhz))
+                    .unwrap_or(computed_mhz)
+            } else {
+                computed_mhz
+            };
+            let actual = read_intel_gpu_max_mhz();
+            let expected_text = format!("{} MHz", target_mhz);
+            let item = match actual {
+                Some(a) if (a as i64 - target_mhz as i64).abs() <= 15 => VerifyItem {
+                    subsystem: "Intel GPU Freq".to_string(),
+                    expected: expected_text,
+                    actual: format!("{} MHz", a),
+                    status: VerifyStatus::Ok,
+                },
+                Some(a) => VerifyItem {
+                    subsystem: "Intel GPU Freq".to_string(),
+                    expected: expected_text,
+                    actual: format!("{} MHz", a),
+                    status: VerifyStatus::Mismatch(String::new()),
+                },
+                None => VerifyItem {
+                    subsystem: "Intel GPU Freq".to_string(),
+                    expected: expected_text,
+                    actual: "unreadable".to_string(),
+                    status: VerifyStatus::Mismatch("could not read current value".to_string()),
+                },
+            };
+            items.push(item);
+            if profile == Profile::Custom {
+                let min_target = custom
+                    .intel_gpu_min_mhz
+                    .map(|mhz| mhz.clamp(min_mhz, max_mhz))
+                    .unwrap_or(min_mhz)
+                    .min(target_mhz);
+                let expected_text = format!("{} MHz", min_target);
+                let actual_min = read_intel_gpu_min_mhz();
+                items.push(match actual_min {
+                    Some(a) if (a as i64 - min_target as i64).abs() <= 15 => VerifyItem {
+                        subsystem: "Intel GPU Min Freq".to_string(),
+                        expected: expected_text,
+                        actual: format!("{} MHz", a),
+                        status: VerifyStatus::Ok,
+                    },
+                    Some(a) => VerifyItem {
+                        subsystem: "Intel GPU Min Freq".to_string(),
+                        expected: expected_text,
+                        actual: format!("{} MHz", a),
+                        status: VerifyStatus::Mismatch(String::new()),
+                    },
+                    None => VerifyItem {
+                        subsystem: "Intel GPU Min Freq".to_string(),
+                        expected: expected_text,
+                        actual: "unreadable".to_string(),
+                        status: VerifyStatus::Mismatch("could not read current value".to_string()),
+                    },
+                });
+            }
+        }
+    }
+
+    if caps.has_amd_gpu_dpm {
+        let level = match target_gpu {
+            GpuMode::LowPower => "low",
+            GpuMode::Balanced => "auto",
+            GpuMode::HighPerformance => "high",
+        };
+        items.push(cmp_text("AMD GPU DPM", level, read_amd_gpu_level()));
+    }
+
+    if let (Some(min_w), Some(max_w)) = (caps.nvidia_min_w, caps.nvidia_max_w) {
+        let target_w = if profile == Profile::Custom {
+            if let Some(w) = custom.nvidia_pl_w {
+                w.clamp(min_w, max_w)
+            } else {
+                match target_gpu {
+                    GpuMode::LowPower => min_w + ((max_w.saturating_sub(min_w)) * 40) / 100,
+                    GpuMode::Balanced => min_w + ((max_w.saturating_sub(min_w)) * 75) / 100,
+                    GpuMode::HighPerformance => max_w,
+                }
+                .clamp(min_w, max_w)
+            }
+        } else {
+            match target_gpu {
+                GpuMode::LowPower => {
+                    if profile == Profile::UltraSave {
+                        min_w
+                    } else {
+                        min_w + ((max_w.saturating_sub(min_w)) * 40) / 100
+                    }
+                }
+                GpuMode::Balanced => min_w + ((max_w.saturating_sub(min_w)) * 75) / 100,
+                GpuMode::HighPerformance => max_w,
+            }
+            .clamp(min_w, max_w)
+        };
+        let expected_text = format!("{} W", target_w);
+        let actual = crate::backend::hardware::current_nvidia_power_limit_w();
+        let item = match actual {
+            Some(a) if (a as i64 - target_w as i64).abs() <= 1 => VerifyItem {
+                subsystem: "NVIDIA Power Limit".to_string(),
+                expected: expected_text,
+                actual: format!("{} W", a),
+                status: VerifyStatus::Ok,
+            },
+            Some(a) => VerifyItem {
+                subsystem: "NVIDIA Power Limit".to_string(),
+                expected: expected_text,
+                actual: format!("{} W", a),
+                status: VerifyStatus::Mismatch(String::new()),
+            },
+            None => VerifyItem {
+                subsystem: "NVIDIA Power Limit".to_string(),
+                expected: expected_text,
+                actual: "unreadable".to_string(),
+                status: VerifyStatus::Mismatch("could not read power limit".to_string()),
+            },
+        };
+        items.push(item);
+    }
+    if profile == Profile::Custom && caps.has_nvidia_runtime_pm {
+        if let (Some(path), Some(auto)) = (
+            crate::backend::hardware::nvidia_power_control_path(),
+            custom.nvidia_autosuspend,
+        ) {
+            let expected = if auto { "auto" } else { "on" };
+            items.push(cmp_text("NVIDIA Runtime PM", expected, read_trim(&path)));
+        }
+    }
+
+    if let Some(max_w) = caps.rapl_pl1_max_w {
+        let target_w = if profile == Profile::Custom {
+            if let Some(w) = custom.rapl_pl1_w {
+                w.clamp(5, max_w)
+            } else {
+                ((max_w * target_freq_pct as u32) / 100).clamp(5, max_w)
+            }
+        } else {
+            let pct = match profile {
+                Profile::UltraSave => 45,
+                Profile::Save => 70,
+                Profile::Balanced => 100,
+                Profile::Performance => 100,
+                Profile::Custom => target_freq_pct as u32,
+            };
+            ((max_w * pct) / 100).clamp(5, max_w)
+        };
+        let actual = read_rapl_pl1_uw().map(|uw| uw / 1_000_000);
+        items.push(cmp_u64(
+            "CPU Power Limit (PL1)",
+            target_w as u64,
+            actual,
+            " W",
+        ));
+    }
+
+    if let Some(max_w) = caps.rapl_pl2_max_w {
+        let target_w = if profile == Profile::Custom {
+            if let Some(w) = custom.rapl_pl2_w {
+                w.clamp(5, max_w)
+            } else {
+                max_w
+            }
+        } else {
+            let pct = match profile {
+                Profile::UltraSave => 45,
+                Profile::Save => 70,
+                Profile::Balanced => 100,
+                Profile::Performance => 100,
+                Profile::Custom => 100,
+            };
+            ((max_w * pct) / 100).clamp(5, max_w)
+        };
+        let actual = read_rapl_pl2_uw().map(|uw| uw / 1_000_000);
+        items.push(cmp_u64(
+            "CPU Power Limit (PL2)",
+            target_w as u64,
+            actual,
+            " W",
+        ));
+    }
+
+    if caps.has_pcie_aspm
+        && !caps.available_aspm_policies.is_empty()
+        && crate::config::load_aspm_status().as_deref() != Some("unsupported")
+    {
+        let aspm_opt = if profile == Profile::Custom {
+            custom
+                .aspm_policy
+                .as_deref()
+                .filter(|p| caps.available_aspm_policies.iter().any(|a| a == p))
+        } else {
+            let prefs: &[&str] = match profile {
+                Profile::Performance => &["performance"],
+                Profile::Balanced => &["default"],
+                Profile::Save => &["powersave", "powersupersave", "default"],
+                Profile::UltraSave => &["powersupersave", "powersave"],
+                Profile::Custom => &[],
+            };
+            pick_first(&caps.available_aspm_policies, prefs)
+        };
+        if let Some(policy) = aspm_opt {
+            let actual = read_trim("/sys/module/pcie_aspm/parameters/policy").map(|raw| {
+                raw.split_whitespace()
+                    .find(|tok| tok.starts_with('[') && tok.ends_with(']'))
+                    .map(|tok| tok.trim_matches(|c| c == '[' || c == ']').to_string())
+                    .unwrap_or_else(|| raw.clone())
+            });
+            items.push(cmp_text("PCIe ASPM", policy, actual));
+        }
+    }
+
+    if caps.has_sata_storage {
+        items.push(evaluate_sata_policies(
+            target_sata,
+            &read_all_sata_policies(),
+        ));
+    }
+
+    if caps.has_intel_hda_audio {
+        let expected = if target_audio { "1" } else { "0" };
+        let actual = read_trim("/sys/module/snd_hda_intel/parameters/power_save");
+        items.push(cmp_text("Audio Power", expected, actual));
+    }
+
+    if caps.has_usb_buses && target_usb {
+        let auto_count = count_usb_autosuspend();
+        let item = if auto_count > 0 {
+            VerifyItem {
+                subsystem: "USB Power".to_string(),
+                expected: "auto (non-HID)".to_string(),
+                actual: format!("{} device(s) auto", auto_count),
+                status: VerifyStatus::Ok,
+            }
+        } else {
+            VerifyItem {
+                subsystem: "USB Power".to_string(),
+                expected: "auto (non-HID)".to_string(),
+                actual: "no non-HID device set to auto".to_string(),
+                status: VerifyStatus::Mismatch(String::new()),
+            }
+        };
+        items.push(item);
+    }
+
+    if caps.has_iw && caps.has_wifi_device {
+        let expected = if target_wifi { "on" } else { "off" };
+        items.push(cmp_text(
+            "Wi-Fi Power",
+            expected,
+            read_wifi_power_save(),
+        ));
+    }
+
+    if caps.has_writeback {
+        let actual = read_trim("/proc/sys/vm/dirty_writeback_centisecs")
+            .and_then(|v| v.parse::<u64>().ok());
+        items.push(cmp_u64(
+            "VM Writeback",
+            target_wb as u64,
+            actual,
+            " cs",
+        ));
+    }
+
+    if caps.has_nmi_watchdog {
+        let expected = if target_nmi { 1u64 } else { 0u64 };
+        let actual = read_trim("/proc/sys/kernel/nmi_watchdog").and_then(|v| v.parse::<u64>().ok());
+        items.push(cmp_u64("NMI Watchdog", expected, actual, ""));
+    }
+
+    if profile == Profile::Custom {
+        if caps.has_swappiness {
+            let actual = read_trim("/proc/sys/vm/swappiness")
+                .and_then(|v| v.parse::<u64>().ok());
+            items.push(cmp_u64(
+                "VM Swappiness",
+                custom.swappiness as u64,
+                actual,
+                "",
+            ));
+        }
+        if let Some(path) = crate::backend::hardware::min_perf_pct_path() {
+            let actual = read_trim(path).and_then(|v| v.parse::<u64>().ok());
+            items.push(cmp_u64(
+                "CPU Min Freq",
+                custom.min_freq_pct as u64,
+                actual,
+                "%",
+            ));
+        }
+        if caps.has_charge_limit {
+            if let Some(limit) = custom.battery_charge_limit_pct {
+                let expected = if caps.charge_limit_conservation {
+                    if limit < 100 {
+                        60
+                    } else {
+                        100
+                    }
+                } else {
+                    limit
+                };
+                let actual = crate::backend::hardware::current_battery_charge_limit();
+                items.push(cmp_u64(
+                    "Battery Charge Limit",
+                    expected as u64,
+                    actual.map(|v| v as u64),
+                    "%",
+                ));
+            }
+        }
+        if caps.has_intel_epb {
+            if let Some(epb) = custom.intel_epb {
+                let actual = read_trim("/sys/devices/system/cpu/cpu0/power/energy_perf_bias")
+                    .or_else(|| {
+                        read_trim("/sys/devices/system/cpu/cpu0/cpufreq/energy_perf_bias")
+                    })
+                    .and_then(|v| v.parse::<u64>().ok());
+                items.push(cmp_u64("Intel EPB", epb as u64, actual, ""));
+            }
+        }
+        if caps.has_hwp_dynamic_boost {
+            if let Some(on) = custom.hwp_dynamic_boost {
+                let actual = crate::backend::hardware::intel_pstate_toggle_path("hwp_dynamic_boost")
+                    .and_then(|p| read_trim(&p))
+                    .and_then(|v| v.parse::<u64>().ok());
+                items.push(cmp_u64(
+                    "HWP Dynamic Boost",
+                    u64::from(on),
+                    actual,
+                    "",
+                ));
+            }
+        }
+        if caps.has_intel_energy_efficiency {
+            if let Some(on) = custom.intel_energy_efficiency {
+                let actual =
+                    crate::backend::hardware::intel_pstate_toggle_path("energy_efficiency")
+                        .and_then(|p| read_trim(&p))
+                        .and_then(|v| v.parse::<u64>().ok());
+                items.push(cmp_u64(
+                    "Energy Efficiency",
+                    u64::from(on),
+                    actual,
+                    "",
+                ));
+            }
+        }
+        if let Some(sched) = custom
+            .io_scheduler
+            .as_deref()
+            .filter(|s| caps.available_io_schedulers.iter().any(|a| a == s))
+        {
+            items.push(cmp_text(
+                "I/O Scheduler",
+                sched,
+                read_first_io_scheduler(),
+            ));
+        }
+    }
+
+    items
 }
 
 #[cfg(test)]
@@ -993,17 +2355,19 @@ mod tests {
             ],
             has_usb_buses: true,
             has_nmi_watchdog: true,
+            has_cores_online: true,
             ..Default::default()
         }
     }
 
     #[test]
     fn ultrasave_aggressively_caps_cpu_igpu_and_halves_cores() {
-        let (steps, _report) = build_profile_steps(
+        let (steps, _report) = build_profile_steps_impl(
             Profile::UltraSave,
             &mock_intel_caps(),
             false,
             &CustomConfig::default(),
+            false,
         );
         assert!(steps.iter().any(|s| s.label.contains("45%")));
         assert!(steps.iter().any(|s| s.label == "Intel Turbo Boost → disabled"));
@@ -1012,10 +2376,10 @@ mod tests {
         assert!(steps.iter().any(|s| s.label == "CPU cores online → 6/12"));
         assert!(steps
             .iter()
-            .any(|s| s.command.contains("echo 0 > /sys/devices/system/cpu/cpu6/online")));
+            .any(|s| s.command.contains("cpu6/online") && s.command.contains("echo 0")));
         assert!(!steps
             .iter()
-            .any(|s| s.command.contains("echo 0 > /sys/devices/system/cpu/cpu0/online")));
+            .any(|s| s.command.contains("cpu0/online; if [ -w \"$f\" ] && echo 0")));
     }
 
     #[test]
@@ -1029,9 +2393,24 @@ mod tests {
         }
         .clamped(12);
         assert_eq!(cfg.max_freq_pct, 35);
-        assert_eq!(cfg.undervolt_mv, -50);
+        assert_eq!(cfg.undervolt_mv, -70);
         assert_eq!(cfg.max_online_cores, 2);
         assert_eq!(cfg.dirty_writeback_cs, 100);
+    }
+
+    #[test]
+    fn custom_battery_limit_uses_conservation_mode_when_needed() {
+        let mut caps = mock_intel_caps();
+        caps.has_charge_limit = true;
+        caps.charge_limit_conservation = true;
+        let custom = CustomConfig {
+            battery_charge_limit_pct: Some(60),
+            ..Default::default()
+        };
+        let (steps, _) = build_profile_steps(Profile::Custom, &caps, false, &custom);
+        assert!(steps.iter().any(|s| {
+            s.label.contains("Conservation") && s.command.contains("conservation_mode")
+        }));
     }
 
     #[test]
@@ -1044,5 +2423,172 @@ mod tests {
         );
         assert!(steps.iter().any(|s| s.label == "CPU governor → performance"));
         assert!(!steps.iter().any(|s| s.label.starts_with("CPU EPP")));
+    }
+
+    #[test]
+    fn verify_profile_skips_unsupported_hardware() {
+        let caps = HardwareCapabilities::default();
+        let items = verify_profile(
+            Profile::Balanced,
+            &caps,
+            &CustomConfig::default(),
+            false,
+        );
+        assert!(items.is_empty());
+    }
+
+    #[test]
+    fn verification_helpers_compare_values() {
+        let ok = cmp_text("CPU Governor", "powersave", Some("powersave".to_string()));
+        assert_eq!(ok.status, VerifyStatus::Ok);
+        let mismatch = cmp_u64("CPU Max Perf", 75, Some(90), "%");
+        assert!(matches!(mismatch.status, VerifyStatus::Mismatch(_)));
+        assert_eq!(mismatch.expected, "75%");
+        assert_eq!(mismatch.actual, "90%");
+        let unreadable = cmp_text("CPU EPP", "power", None);
+        assert!(matches!(unreadable.status, VerifyStatus::Mismatch(_)));
+    }
+
+    #[test]
+    fn clean_shell_error_strips_shell_and_echo_prefixes() {
+        assert_eq!(
+            clean_shell_error("sh: 22: echo: echo: I/O error\n"),
+            "I/O error"
+        );
+        assert_eq!(clean_shell_error("echo: permission denied"), "permission denied");
+        assert_eq!(clean_shell_error("  plain failure  "), "plain failure");
+    }
+
+    #[test]
+    fn aspm_write_errors_are_classified_as_unsupported() {
+        assert!(is_aspm_unsupported_error("i/o error"));
+        assert!(is_aspm_unsupported_error("invalid argument"));
+        assert!(is_aspm_unsupported_error("operation not supported"));
+        assert!(is_aspm_unsupported_error("permission denied"));
+        assert!(!is_aspm_unsupported_error("no such file or directory"));
+    }
+
+    #[test]
+    fn sata_verify_passes_when_any_host_matches() {
+        let policies = vec![
+            "keep_firmware_settings".to_string(),
+            "keep_firmware_settings".to_string(),
+            "keep_firmware_settings".to_string(),
+            "keep_firmware_settings".to_string(),
+            "max_performance".to_string(),
+        ];
+        let ok = evaluate_sata_policies("max_performance", &policies);
+        assert_eq!(ok.status, VerifyStatus::Ok);
+        assert_eq!(ok.actual, "max_performance (1/5 hosts)");
+
+        let bad = evaluate_sata_policies("min_power", &policies);
+        assert!(matches!(bad.status, VerifyStatus::Mismatch(_)));
+        assert_eq!(bad.actual, "keep_firmware_settings/max_performance (0/5 hosts)");
+
+        let empty = evaluate_sata_policies("min_power", &[]);
+        assert!(matches!(empty.status, VerifyStatus::Mismatch(_)));
+        assert_eq!(empty.actual, "unreadable");
+    }
+
+    #[test]
+    fn custom_pl2_and_igpu_overrides_build_expected_steps() {
+        let mut caps = mock_intel_caps();
+        caps.rapl_pl1_max_w = Some(45);
+        caps.rapl_pl2_max_w = Some(90);
+        let custom = CustomConfig {
+            rapl_pl1_w: Some(30),
+            rapl_pl2_w: Some(60),
+            intel_gpu_max_mhz: Some(800),
+            intel_gpu_min_mhz: Some(500),
+            ..Default::default()
+        };
+        let (steps, _) = build_profile_steps(Profile::Custom, &caps, false, &custom);
+        let pl2 = steps
+            .iter()
+            .find(|s| s.subsystem == "CPU Power Limit (PL2)")
+            .expect("PL2 step missing");
+        assert_eq!(pl2.label, "RAPL PL2 (short-term) → 60 W");
+        assert!(pl2.command.contains("constraint_1_power_limit_uw"));
+        assert!(pl2.command.contains("60000000"));
+        let igpu = steps
+            .iter()
+            .find(|s| s.subsystem == "Intel GPU Freq")
+            .expect("iGPU step missing");
+        assert_eq!(igpu.label, "Intel iGPU max freq → 800 MHz");
+        assert!(igpu.command.contains("echo 800"));
+        let igpu_min = steps
+            .iter()
+            .find(|s| s.subsystem == "Intel GPU Min Freq")
+            .expect("iGPU min step missing");
+        assert_eq!(igpu_min.label, "Intel iGPU min freq → 500 MHz");
+        assert!(igpu_min.command.contains("gt_min_freq_mhz"));
+    }
+
+    #[test]
+    fn custom_hwp_and_energy_efficiency_build_and_verify() {
+        let mut caps = mock_intel_caps();
+        caps.has_hwp_dynamic_boost = true;
+        caps.has_intel_energy_efficiency = true;
+        let custom = CustomConfig {
+            hwp_dynamic_boost: Some(true),
+            intel_energy_efficiency: Some(false),
+            ..Default::default()
+        };
+        let (steps, _) = build_profile_steps(Profile::Custom, &caps, false, &custom);
+        let hwp = steps
+            .iter()
+            .find(|s| s.subsystem == "HWP Dynamic Boost")
+            .expect("HWP step missing");
+        assert_eq!(hwp.label, "HWP dynamic boost → enabled");
+        assert!(hwp.command.contains("hwp_dynamic_boost"));
+        assert!(hwp.command.contains("echo 1"));
+        let ee = steps
+            .iter()
+            .find(|s| s.subsystem == "Energy Efficiency")
+            .expect("efficiency step missing");
+        assert_eq!(ee.label, "Intel energy efficiency → disabled");
+        assert!(ee.command.contains("energy_efficiency"));
+        assert!(ee.command.contains("echo 0"));
+        let items = verify_profile(Profile::Custom, &caps, &custom, false);
+        let hwp_v = items
+            .iter()
+            .find(|i| i.subsystem == "HWP Dynamic Boost")
+            .expect("HWP verify missing");
+        assert_eq!(hwp_v.expected, "1");
+        let ee_v = items
+            .iter()
+            .find(|i| i.subsystem == "Energy Efficiency")
+            .expect("efficiency verify missing");
+        assert_eq!(ee_v.expected, "0");
+    }
+
+    #[test]
+    fn custom_verify_expects_pl2_and_igpu_overrides() {
+        let mut caps = mock_intel_caps();
+        caps.rapl_pl1_max_w = Some(45);
+        caps.rapl_pl2_max_w = Some(90);
+        let custom = CustomConfig {
+            rapl_pl1_w: Some(30),
+            rapl_pl2_w: Some(60),
+            intel_gpu_max_mhz: Some(800),
+            intel_gpu_min_mhz: Some(500),
+            ..Default::default()
+        };
+        let items = verify_profile(Profile::Custom, &caps, &custom, false);
+        let pl2 = items
+            .iter()
+            .find(|i| i.subsystem == "CPU Power Limit (PL2)")
+            .expect("PL2 verify missing");
+        assert_eq!(pl2.expected, "60 W");
+        let igpu = items
+            .iter()
+            .find(|i| i.subsystem == "Intel GPU Freq")
+            .expect("iGPU verify missing");
+        assert_eq!(igpu.expected, "800 MHz");
+        let igpu_min = items
+            .iter()
+            .find(|i| i.subsystem == "Intel GPU Min Freq")
+            .expect("iGPU min verify missing");
+        assert_eq!(igpu_min.expected, "500 MHz");
     }
 }

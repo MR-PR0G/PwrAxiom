@@ -262,25 +262,33 @@ case "$cmd" in
         require_argc 1 "$#"
         req_w="$1"
         is_uint "$req_w" || usage_err "invalid rapl-pl: $req_w"
-        rapl_dir="/sys/class/powercap/intel-rapl:0"
-        target="$rapl_dir/constraint_0_power_limit_uw"
-        [[ -w "$target" ]] || exit 0
-        req_uw=$(( req_w * 1000000 ))
-        min_uw=5000000
-        max_uw=500000000
-        if [[ -r "$rapl_dir/constraint_0_max_power_uw" ]]; then
-            hw_max="$(<"$rapl_dir/constraint_0_max_power_uw")"
-            if is_uint "$hw_max" && (( hw_max > 0 )); then
-                max_uw="$hw_max"
+        applied=0
+        for rapl_dir in /sys/class/powercap/intel-rapl:* /sys/class/powercap/intel-rapl/intel-rapl:*; do
+            [[ -d "$rapl_dir" ]] || continue
+            [[ -r "$rapl_dir/name" ]] || continue
+            [[ "$(<"$rapl_dir/name")" == package* ]] || continue
+            target="$rapl_dir/constraint_0_power_limit_uw"
+            [[ -w "$target" ]] || continue
+            req_uw=$(( req_w * 1000000 ))
+            min_uw=5000000
+            max_uw=500000000
+            if [[ -r "$rapl_dir/constraint_0_max_power_uw" ]]; then
+                hw_max="$(<"$rapl_dir/constraint_0_max_power_uw")"
+                if is_uint "$hw_max" && (( hw_max > 0 )); then
+                    max_uw="$hw_max"
+                fi
             fi
-        fi
-        if (( max_uw < min_uw )); then
-            min_uw="$max_uw"
-        fi
-        clamped="$req_uw"
-        (( clamped < min_uw )) && clamped="$min_uw"
-        (( clamped > max_uw )) && clamped="$max_uw"
-        printf '%s\n' "$clamped" > "$target"
+            if (( max_uw < min_uw )); then
+                min_uw="$max_uw"
+            fi
+            clamped="$req_uw"
+            (( clamped < min_uw )) && clamped="$min_uw"
+            (( clamped > max_uw )) && clamped="$max_uw"
+            if printf '%s\n' "$clamped" > "$target"; then
+                applied=1
+            fi
+        done
+        [[ "$applied" -eq 1 ]] || exit 0
         ;;
 
     *)

@@ -1,45 +1,270 @@
 use glib::clone;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, DropDown, Entry, Label, Orientation, Overlay, PolicyType,
-    Revealer, RevealerTransitionType, Scale, ScrolledWindow, Stack, StackTransitionType,
-    StringList, Switch, Window,
+    Align, Box as GtkBox, Button, DropDown, Entry, Grid, Label, Orientation, PolicyType,
+    ScrolledWindow, Stack, StackTransitionType, StringList, Window,
 };
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use crate::backend::{BackendManager, CustomConfig, GpuMode};
+use crate::backend::{BackendManager, CustomConfig, GpuMode, Profile};
 use crate::config::{self, SavedPreset};
+use crate::ui::widgets::{AxiomSlider, ChoiceSlider, ToggleTile};
 
-fn col_card(title: &str) -> GtkBox {
-    let card = GtkBox::new(Orientation::Vertical, 4);
-    card.add_css_class("custom-col-card");
-    card.set_hexpand(true);
-    let lbl = Label::builder()
-        .label(title.to_uppercase())
-        .css_classes(["cpu-brand"])
-        .halign(Align::Start)
-        .build();
-    card.append(&lbl);
-    card
+const SATA_VALS: [&str; 3] = ["min_power", "med_power_with_dipm", "max_performance"];
+
+fn tab_button(label: &str) -> Button {
+    Button::builder()
+        .label(label)
+        .css_classes(["custom-tab-btn"])
+        .focusable(false)
+        .hexpand(true)
+        .build()
 }
 
-fn compact_row(title: &str, widget: &impl IsA<gtk4::Widget>) -> GtkBox {
-    let row = GtkBox::new(Orientation::Horizontal, 10);
-    let t = Label::builder()
-        .label(title)
-        .css_classes(["custom-row-title"])
+fn tab_grid(_cols: i32) -> Grid {
+    Grid::builder()
+        .column_homogeneous(true)
+        .row_homogeneous(true)
+        .column_spacing(8)
+        .row_spacing(4)
+        .hexpand(true)
+        .vexpand(true)
+        .build()
+}
+
+fn prepare_tile(widget: &impl IsA<gtk4::Widget>) {
+    let w: &gtk4::Widget = widget.upcast_ref();
+    w.set_hexpand(true);
+    w.set_vexpand(true);
+}
+
+fn as_widget(widget: &impl IsA<gtk4::Widget>) -> &gtk4::Widget {
+    widget.upcast_ref()
+}
+
+/// Orders the hardware's available choices from lowest power / most saving
+/// (left) to highest performance (right); unknown values keep their order at
+/// the end.
+fn order_available(available: &[String], preference: &[&str]) -> Vec<String> {
+    let mut ordered: Vec<String> = Vec::new();
+    for pref in preference {
+        if let Some(v) = available.iter().find(|a| a.as_str() == *pref) {
+            ordered.push(v.clone());
+        }
+    }
+    for v in available {
+        if !ordered.iter().any(|o| o == v) {
+            ordered.push(v.clone());
+        }
+    }
+    ordered
+}
+
+/// Default/balanced selection for a choice track: the named balanced value
+/// when available, otherwise the middle of the ordered list.
+fn default_choice_index(ordered: &[String], preferred: &str) -> usize {
+    ordered
+        .iter()
+        .position(|v| v == preferred)
+        .unwrap_or_else(|| {
+            if ordered.is_empty() {
+                0
+            } else {
+                (ordered.len() - 1) / 2
+            }
+        })
+}
+
+fn choice_index(ordered: &[String], value: Option<&str>, default_idx: usize) -> usize {
+    value
+        .and_then(|v| ordered.iter().position(|x| x.as_str() == v))
+        .unwrap_or(default_idx)
+}
+
+fn battery_option_index(
+    limit: Option<u8>,
+    options: &[(Option<u8>, String)],
+    default_idx: usize,
+) -> usize {
+    match limit {
+        None => options
+            .iter()
+            .position(|(v, _)| v.is_none())
+            .unwrap_or(default_idx),
+        Some(pct) => options
+            .iter()
+            .position(|(v, _)| *v == Some(pct))
+            .or_else(|| {
+                options
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, (v, _))| {
+                        v.map(|x| (i, (x as i32 - pct as i32).abs()))
+                    })
+                    .min_by_key(|(_, diff)| *diff)
+                    .map(|(i, _)| i)
+            })
+            .unwrap_or(default_idx),
+    }
+}
+
+fn custom_gpu_target_mhz(mode: GpuMode, min_mhz: u32, max_mhz: u32) -> u32 {
+    let pct = match mode {
+        GpuMode::LowPower => 65,
+        GpuMode::Balanced => 90,
+        GpuMode::HighPerformance => 100,
+    };
+    (min_mhz + ((max_mhz.saturating_sub(min_mhz)) * pct) / 100).clamp(min_mhz, max_mhz)
+}
+
+fn open_verify_dialog(parent: Option<Window>) {
+    let hw = crate::backend::HardwareManager::new();
+    let caps = hw.probe();
+    let profile = config::load_profile();
+    let custom = config::load_custom_config();
+    let ppd_active = caps
+        .active_daemons
+        .iter()
+        .any(|d| d == "power-profiles-daemon");
+    let daemon_applied =
+        ppd_active && caps.has_powerprofilesctl && profile != Profile::Custom;
+    let items =
+        crate::backend::profiles::verify_profile(profile, &caps, &custom, daemon_applied);
+
+    let dialog = Window::builder()
+        .title("Verify Saved Profile")
+        .modal(true)
+        .default_width(600)
+        .default_height(480)
+        .resizable(true)
+        .build();
+    dialog.add_css_class("auth-win");
+    if let Some(p) = parent {
+        dialog.set_transient_for(Some(&p));
+    }
+
+    let root = GtkBox::new(Orientation::Vertical, 10);
+    root.set_margin_top(18);
+    root.set_margin_bottom(18);
+    root.set_margin_start(18);
+    root.set_margin_end(18);
+
+    let header = GtkBox::new(Orientation::Horizontal, 8);
+    let title = Label::builder()
+        .label(format!("VERIFY — {:?}", profile))
+        .css_classes(["auth-title"])
         .halign(Align::Start)
         .hexpand(true)
         .build();
-    row.append(&t);
-    row.append(widget);
-    row
+    let close_btn = Button::with_label("Close");
+    close_btn.add_css_class("git-btn");
+    close_btn.connect_clicked(clone!(@weak dialog => move |_| dialog.close()));
+    header.append(&title);
+    header.append(&close_btn);
+
+    let mut ok = 0usize;
+    let mut bad = 0usize;
+    let mut skip = 0usize;
+    let list = GtkBox::new(Orientation::Vertical, 6);
+    if items.is_empty() {
+        list.append(
+            &Label::builder()
+                .label("No verifiable controls were found on this hardware.")
+                .css_classes(["auth-sub"])
+                .halign(Align::Start)
+                .wrap(true)
+                .build(),
+        );
+    }
+    for item in &items {
+        let (icon, icon_css, detail) = match &item.status {
+            crate::backend::profiles::VerifyStatus::Ok => {
+                ok += 1;
+                ("✓", "verify-ok", item.actual.clone())
+            }
+            crate::backend::profiles::VerifyStatus::Mismatch(detail) => {
+                bad += 1;
+                let suffix = if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", detail)
+                };
+                (
+                    "✗",
+                    "verify-bad",
+                    format!(
+                        "expected {}, got {}{}",
+                        item.expected, item.actual, suffix
+                    ),
+                )
+            }
+            crate::backend::profiles::VerifyStatus::Skipped(reason) => {
+                skip += 1;
+                ("–", "verify-skip", format!("skipped ({})", reason))
+            }
+        };
+        let row = GtkBox::new(Orientation::Horizontal, 8);
+        row.add_css_class("verify-row");
+        let icon_lbl = Label::builder()
+            .label(icon)
+            .css_classes([icon_css])
+            .valign(Align::Start)
+            .width_request(16)
+            .build();
+        let text_box = GtkBox::new(Orientation::Vertical, 1);
+        text_box.set_hexpand(true);
+        let name = Label::builder()
+            .label(&item.subsystem)
+            .css_classes(["verify-name"])
+            .halign(Align::Start)
+            .build();
+        let detail_lbl = Label::builder()
+            .label(&detail)
+            .css_classes(["verify-detail"])
+            .halign(Align::Start)
+            .wrap(true)
+            .selectable(true)
+            .xalign(0.0)
+            .build();
+        text_box.append(&name);
+        text_box.append(&detail_lbl);
+        row.append(&icon_lbl);
+        row.append(&text_box);
+        list.append(&row);
+    }
+
+    let summary = Label::builder()
+        .label(format!(
+            "{} verified · {} mismatch(es) · {} skipped",
+            ok, bad, skip
+        ))
+        .css_classes(if bad > 0 {
+            ["error-count-label", "error-count-alert"].as_ref()
+        } else {
+            ["error-count-label", "verify-ok"].as_ref()
+        })
+        .halign(Align::Start)
+        .build();
+
+    let scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::External)
+        .vexpand(true)
+        .css_classes(["hidden-scroll"])
+        .child(&list)
+        .build();
+
+    root.append(&header);
+    root.append(&summary);
+    root.append(&scroll);
+    dialog.set_child(Some(&root));
+    dialog.present();
 }
 
-/// Always-visible collapsible & scrollable 2-column Custom Setup panel.
-/// Expands cleanly into extra vertical space when open, and collapses on
-/// half-height split-screen windows.
+/// Modern 3-tab Custom Setup panel with full-width tabs, custom sliders/choice
+/// tracks, capability-aware dimming + precise tooltips, fixed footer and no
+/// inner scrolling.
 pub fn build_inline_panel<F>(is_custom_active: bool, on_apply: F) -> (GtkBox, Label)
 where
     F: Fn() + 'static,
@@ -50,8 +275,40 @@ where
             return (GtkBox::new(Orientation::Vertical, 0), Label::new(None));
         }
     };
+    let msr_status = config::load_msr_status();
+    let msr_ok = caps.has_msr_undervolt
+        && !matches!(msr_status.as_deref(), Some("locked") | Some("unsupported"));
+    let msr_badge = if msr_ok {
+        None
+    } else if !caps.has_msr_undervolt {
+        Some("Unavailable")
+    } else {
+        match msr_status.as_deref() {
+            Some("locked") => Some("BIOS locked"),
+            Some("unsupported") => Some("Unsupported"),
+            _ => Some("Unavailable"),
+        }
+    };
+    let msr_tooltip = match msr_status.as_deref() {
+        Some("locked") => {
+            "MSR 0x150 is locked by BIOS/Plundervolt protection on this system; undervolting is unavailable.".to_string()
+        }
+        Some("unsupported") => {
+            "Intel MSR undervolting is not available (msr device/module missing or unsupported).".to_string()
+        }
+        _ if !caps.has_msr_undervolt => {
+            "Intel MSR undervolting is only available on Intel CPUs with /dev/cpu/0/msr.".to_string()
+        }
+        Some("available") => {
+            "Intel MSR undervolting is verified available: applies -5..-70 mV to CPU core + cache and checks readback.".to_string()
+        }
+        _ => {
+            "Applies -5..-70 mV to Intel CPU core + cache via MSR 0x150 (requires root; BIOS lock is detected and verified on apply).".to_string()
+        }
+    };
+    let aspm_unsupported = config::load_aspm_status().as_deref() == Some("unsupported");
 
-    let panel = GtkBox::new(Orientation::Vertical, 6);
+    let panel = GtkBox::new(Orientation::Vertical, 2);
     panel.add_css_class("custom-inline-panel");
     if is_custom_active {
         panel.add_css_class("custom-inline-panel-active");
@@ -59,6 +316,7 @@ where
     panel.set_hexpand(true);
     panel.set_vexpand(true);
 
+    // ---- Header ----
     let header = GtkBox::new(Orientation::Horizontal, 10);
     header.set_valign(Align::Center);
     let title = Label::builder()
@@ -74,270 +332,680 @@ where
         .valign(Align::Center)
         .visible(is_custom_active)
         .build();
-    let hw_info = Label::builder()
-        .label("Advanced — use presets above if unsure")
-        .css_classes(["auth-sub"])
+    let risk_note = Label::builder()
+        .label("Advanced hardware controls — changes affect stability, heat & battery; use at your own risk.")
+        .css_classes(["custom-risk-note"])
         .halign(Align::End)
         .valign(Align::Center)
         .hexpand(true)
+        .tooltip_text("Changing CPU, GPU, power or kernel settings affects stability, heat and battery life. Values are clamped to safe hardware bounds; proceed knowingly.")
         .build();
-
-    let collapse_btn = Button::builder()
-        .label("▾")
-        .tooltip_text("Collapse / Expand Custom Setup")
-        .css_classes(["custom-collapse-btn"])
-        .valign(Align::Center)
-        .focusable(false)
-        .build();
-
     header.append(&title);
     header.append(&active_badge);
-    header.append(&hw_info);
-    header.append(&collapse_btn);
+    header.append(&risk_note);
     panel.append(&header);
 
-    let body_revealer = Revealer::builder()
-        .transition_type(RevealerTransitionType::SlideDown)
+    let body = GtkBox::new(Orientation::Vertical, 2);
+    body.set_vexpand(true);
+
+    // ---- Full-width 3-tab segmented bar ----
+    let tabs_bar = GtkBox::new(Orientation::Horizontal, 4);
+    tabs_bar.add_css_class("custom-tabs-bar");
+    tabs_bar.set_homogeneous(true);
+    tabs_bar.set_hexpand(true);
+    let tab_specs = [
+        (
+            "CPU & Power",
+            "cpu",
+            "Frequency scaling, turbo, core count, MSR undervolt, HWP boost/efficiency and CPU power limits (PL1 long-term / PL2 short-term).",
+        ),
+        (
+            "GPU & Battery",
+            "gpu",
+            "GPU power/clock targets, NVIDIA wattage cap and battery charge threshold.",
+        ),
+        (
+            "Storage & Kernel",
+            "storage",
+            "PCIe/SATA/USB/audio/Wi-Fi power saving, I/O scheduler, VM writeback/swappiness and NMI watchdog.",
+        ),
+    ];
+    let tab_buttons = [
+        tab_button(tab_specs[0].0),
+        tab_button(tab_specs[1].0),
+        tab_button(tab_specs[2].0),
+    ];
+    for (i, b) in tab_buttons.iter().enumerate() {
+        b.set_tooltip_text(Some(tab_specs[i].2));
+        tabs_bar.append(b);
+    }
+    let tab_desc = Label::builder()
+        .label(tab_specs[0].2)
+        .css_classes(["custom-tab-desc"])
+        .halign(Align::Start)
+        .wrap(true)
+        .build();
+
+    let stack = Stack::builder()
+        .transition_type(StackTransitionType::SlideLeftRight)
         .transition_duration(200)
-        .reveal_child(true)
+        .hhomogeneous(true)
+        .vhomogeneous(true)
+        .hexpand(true)
         .vexpand(true)
         .build();
 
-    let body = GtkBox::new(Orientation::Vertical, 0);
-    body.set_vexpand(true);
+    // ---- Shared controls ----
+    // Choice tracks are ordered left = lowest power / most saving, middle =
+    // balanced/default, right = highest performance.
+    let gov_opts = order_available(
+        &caps.available_governors,
+        &[
+            "powersave",
+            "conservative",
+            "ondemand",
+            "schedutil",
+            "performance",
+            "userspace",
+        ],
+    );
+    let gov_refs: Vec<&str> = gov_opts.iter().map(|s| s.as_str()).collect();
+    let gov_default = default_choice_index(&gov_opts, "powersave");
+    let gov_idx = choice_index(&gov_opts, initial.governor.as_deref(), gov_default);
+    let gov = ChoiceSlider::choice("CPU Governor", &gov_refs, gov_idx);
+    gov.set_enabled(
+        !gov_opts.is_empty(),
+        Some(if gov_opts.is_empty() {
+            "No cpufreq governor interface found."
+        } else {
+            "Kernel CPU frequency scaling policy, left (powersave / efficiency) → right (performance / max clocks)."
+        }),
+    );
 
-    // ---- 2-Column Scrollable Grid ----
-    let cols = GtkBox::new(Orientation::Horizontal, 10);
-    cols.set_homogeneous(true);
-    // Reserve space at the bottom so the last control scrolls cleanly above the floating buttons.
-    cols.set_margin_bottom(52);
+    let epp_opts = order_available(
+        &caps.available_epp,
+        &[
+            "power",
+            "balance_power",
+            "default",
+            "balance_performance",
+            "performance",
+        ],
+    );
+    let epp_refs: Vec<&str> = epp_opts.iter().map(|s| s.as_str()).collect();
+    let epp_default = default_choice_index(&epp_opts, "default");
+    let epp_idx = choice_index(&epp_opts, initial.epp.as_deref(), epp_default);
+    let epp = ChoiceSlider::choice("CPU EPP", &epp_refs, epp_idx);
+    epp.set_enabled(
+        !epp_opts.is_empty(),
+        Some(if epp_opts.is_empty() {
+            "Energy Performance Preference (EPP) is not exposed by this CPU driver."
+        } else {
+            "Energy Performance Preference hint, left (power saving) → right (performance); default is the hardware-balanced hint."
+        }),
+    );
 
-    // Left column: CPU, Power & Safety
-    let left_col = col_card("CPU, Power & Safety");
+    let has_freq_control = caps.has_max_perf_pct
+        || (caps.cpu_min_freq_khz.is_some() && caps.cpu_max_freq_khz.is_some());
+    let freq = AxiomSlider::new(
+        "Max Freq %",
+        35.0,
+        100.0,
+        5.0,
+        initial.max_freq_pct as f64,
+        |v| format!("{:.0}%", v),
+    );
+    freq.set_enabled(
+        has_freq_control,
+        Some(if has_freq_control {
+            "Upper bound for CPU frequency as a percentage of maximum turbo/boost clock (35–100%)."
+        } else {
+            "CPU frequency scaling controls are not available on this system."
+        }),
+    );
 
-    let mut gov_items = vec!["(Keep)"];
-    for g in &caps.available_governors {
-        gov_items.push(g.as_str());
-    }
-    let gov_dd = DropDown::new(Some(StringList::new(&gov_items)), gtk4::Expression::NONE);
-    if let Some(ref g) = initial.governor {
-        if let Some(pos) = caps.available_governors.iter().position(|x| x == g) {
-            gov_dd.set_selected((pos + 1) as u32);
-        }
-    }
-    left_col.append(&compact_row("Governor", &gov_dd));
+    let min_freq = AxiomSlider::new(
+        "Min Freq Floor %",
+        10.0,
+        100.0,
+        5.0,
+        initial.min_freq_pct as f64,
+        |v| format!("{:.0}%", v),
+    );
+    let has_min_freq = crate::backend::hardware::min_perf_pct_path().is_some();
+    min_freq.set_enabled(
+        has_min_freq,
+        Some(if has_min_freq {
+            "Lower bound for CPU frequency as a percentage of minimum clock; higher keeps the CPU responsive at the cost of idle power."
+        } else {
+            "Minimum performance floor requires intel_pstate or amd_pstate."
+        }),
+    );
 
-    let mut epp_items = vec!["(Keep)"];
-    for e in &caps.available_epp {
-        epp_items.push(e.as_str());
-    }
-    let epp_dd = DropDown::new(Some(StringList::new(&epp_items)), gtk4::Expression::NONE);
-    if let Some(ref e) = initial.epp {
-        if let Some(pos) = caps.available_epp.iter().position(|x| x == e) {
-            epp_dd.set_selected((pos + 1) as u32);
-        }
-    }
-    if caps.available_epp.is_empty() {
-        epp_dd.set_sensitive(false);
-    }
-    left_col.append(&compact_row("EPP", &epp_dd));
+    let turbo = ToggleTile::new("Turbo / Boost", initial.turbo_enabled);
+    let has_turbo = caps.has_intel_no_turbo || caps.has_cpufreq_boost;
+    turbo.set_enabled(
+        has_turbo,
+        Some(if has_turbo {
+            "Enables or disables Intel Turbo Boost / AMD Core Performance Boost."
+        } else {
+            "Turbo/boost control is not available on this CPU."
+        }),
+    );
 
-    let freq_scale = Scale::with_range(Orientation::Horizontal, 35.0, 100.0, 5.0);
-    freq_scale.set_width_request(135);
-    freq_scale.set_draw_value(true);
-    freq_scale.set_value(initial.max_freq_pct as f64);
-    left_col.append(&compact_row("Max Freq (%)", &freq_scale));
-
-    let min_freq_scale = Scale::with_range(Orientation::Horizontal, 10.0, 100.0, 5.0);
-    min_freq_scale.set_width_request(135);
-    min_freq_scale.set_draw_value(true);
-    min_freq_scale.set_value(initial.min_freq_pct as f64);
-    left_col.append(&compact_row("Min Freq Floor (%)", &min_freq_scale));
-
-    let turbo_sw = Switch::new();
-    turbo_sw.set_active(initial.turbo_enabled);
-    turbo_sw.set_valign(Align::Center);
-    left_col.append(&compact_row("Turbo / Boost", &turbo_sw));
-
-    let cores_min = caps.cpu_count.min(2) as f64;
-    let cores_max = caps.cpu_count.max(1) as f64;
+    let cores_floor = caps.cpu_count.clamp(1, 2);
+    let cores_ceiling = caps.cpu_count.max(1);
     let initial_cores = if initial.max_online_cores == 0 {
         caps.cpu_count
     } else {
         initial
             .max_online_cores
-            .clamp(caps.cpu_count.min(2), caps.cpu_count.max(1))
+            .clamp(cores_floor, cores_ceiling)
     };
-    let cores_scale = Scale::with_range(Orientation::Horizontal, cores_min, cores_max, 1.0);
-    cores_scale.set_width_request(135);
-    cores_scale.set_draw_value(true);
-    cores_scale.set_value(initial_cores as f64);
-    left_col.append(&compact_row(
+    let cores_fmt_total = caps.cpu_count;
+    let cores = AxiomSlider::new(
         &format!("Cores Enabled (of {})", caps.cpu_count),
-        &cores_scale,
-    ));
+        cores_floor as f64,
+        cores_ceiling as f64,
+        1.0,
+        initial_cores as f64,
+        move |v| format!("{:.0} / {}", v, cores_fmt_total),
+    );
+    let has_cores = caps.has_cores_online && caps.cpu_count > 1;
+    cores.set_enabled(
+        has_cores,
+        Some(if has_cores {
+            "Number of logical CPUs kept online. Offlining cores saves power; cpu0 always stays online."
+        } else {
+            "CPU hotplug is not available on this system (cpu1/online missing)."
+        }),
+    );
 
-    let uv_scale = Scale::with_range(Orientation::Horizontal, -50.0, 0.0, 5.0);
-    uv_scale.set_width_request(135);
-    uv_scale.set_draw_value(true);
-    uv_scale.set_value(initial.undervolt_mv as f64);
-    left_col.append(&compact_row("Undervolt (mV)", &uv_scale));
+    let uv_magnitude = (-initial.undervolt_mv)
+        .clamp(0, -crate::backend::undervolt::MIN_UNDERVOLT_MV) as f64;
+    let uv = AxiomSlider::new(
+        "Undervolt (MSR 0x150)",
+        0.0,
+        (-crate::backend::undervolt::MIN_UNDERVOLT_MV) as f64,
+        5.0,
+        if msr_ok { uv_magnitude } else { 0.0 },
+        |v| format!("{} mV", -(v.round() as i32)),
+    );
+    uv.set_enabled(msr_ok, Some(&msr_tooltip));
+    uv.set_badge_override(msr_badge);
 
-    // Intel RAPL PL1 (W)
+    let has_epb = caps.has_intel_epb;
+    let epb = AxiomSlider::new(
+        "Intel EPB (0–15)",
+        0.0,
+        15.0,
+        1.0,
+        (15 - initial.intel_epb.unwrap_or(6).min(15)) as f64,
+        |v| format!("{:.0}", 15.0 - v),
+    );
+    epb.set_enabled(
+        has_epb,
+        Some(if has_epb {
+            "Intel Energy Performance Bias: left (15) = maximum power savings, right (0) = maximum performance; 6 is balanced."
+        } else {
+            "Intel Energy Performance Bias is not exposed on this CPU."
+        }),
+    );
+
+    let has_hwp_boost = caps.has_hwp_dynamic_boost;
+    let hwp_initial = initial.hwp_dynamic_boost.unwrap_or_else(|| {
+        crate::backend::hardware::read_intel_pstate_toggle("hwp_dynamic_boost").unwrap_or(false)
+    });
+    let hwp = ToggleTile::new("HWP Dynamic Boost", hwp_initial);
+    hwp.set_enabled(
+        has_hwp_boost,
+        Some(if has_hwp_boost {
+            "Intel HWP dynamic boost: lets intel_pstate raise clocks above the normal HWP range when there is headroom. Off saves power; On favors burst performance."
+        } else {
+            "HWP dynamic boost is not exposed by intel_pstate on this CPU."
+        }),
+    );
+
+    let has_energy_efficiency = caps.has_intel_energy_efficiency;
+    let ee_initial = initial.intel_energy_efficiency.unwrap_or_else(|| {
+        crate::backend::hardware::read_intel_pstate_toggle("energy_efficiency").unwrap_or(false)
+    });
+    let ee = ToggleTile::new("Energy Efficiency", ee_initial);
+    ee.set_enabled(
+        has_energy_efficiency,
+        Some(if has_energy_efficiency {
+            "Intel energy efficiency mode (intel_pstate energy_efficiency): favors efficiency over peak frequency when On; Off uses the standard performance-oriented P-state selection."
+        } else {
+            "Intel energy efficiency mode is not exposed by intel_pstate on this CPU."
+        }),
+    );
+
     let rapl_max = caps.rapl_pl1_max_w.unwrap_or(65).max(10) as f64;
-    let rapl_scale = Scale::with_range(Orientation::Horizontal, 5.0, rapl_max, 5.0);
-    rapl_scale.set_width_request(135);
-    rapl_scale.set_draw_value(true);
-    rapl_scale.set_value(initial.rapl_pl1_w.map(|v| v as f64).unwrap_or(rapl_max));
-    rapl_scale.set_sensitive(caps.has_rapl_pl1);
-    left_col.append(&compact_row("CPU PL1 Limit (W)", &rapl_scale));
-
-    // Intel EPB (0..15)
-    let epb_scale = Scale::with_range(Orientation::Horizontal, 0.0, 15.0, 1.0);
-    epb_scale.set_width_request(135);
-    epb_scale.set_draw_value(true);
-    epb_scale.set_value(initial.intel_epb.unwrap_or(6) as f64);
-    epb_scale.set_sensitive(caps.has_intel_epb);
-    left_col.append(&compact_row("Intel EPB (0–15)", &epb_scale));
-
-    // Right column: GPU, Battery, Buses & Kernel
-    let right_col = col_card("GPU, Battery, Buses & I/O");
-
-    let gpu_dd = DropDown::new(
-        Some(StringList::new(&["Low Power", "Balanced", "High Perf"])),
-        gtk4::Expression::NONE,
+    let rapl = AxiomSlider::new(
+        "CPU PL1 (W)",
+        5.0,
+        rapl_max,
+        5.0,
+        initial.rapl_pl1_w.map(|v| v as f64).unwrap_or(rapl_max),
+        |v| format!("{:.0} W", v),
     );
-    gpu_dd.set_selected(match initial.gpu_mode {
-        GpuMode::LowPower => 0,
-        GpuMode::Balanced => 1,
-        GpuMode::HighPerformance => 2,
-    });
-    right_col.append(&compact_row("GPU Target", &gpu_dd));
+    let has_rapl = caps.has_rapl_pl1 && caps.rapl_pl1_max_w.is_some();
+    rapl.set_enabled(
+        has_rapl,
+        Some(if has_rapl {
+            "Long-term package power limit (RAPL constraint_0). Lower values reduce sustained heat and fan noise; capped at the hardware maximum."
+        } else {
+            "RAPL package power limit (constraint_0) is not available on this system."
+        }),
+    );
 
-    // NVIDIA Power Limit (W)
+    let pl2_max = caps.rapl_pl2_max_w.unwrap_or(90).max(5) as f64;
+    let pl2 = AxiomSlider::new(
+        "CPU PL2 (W)",
+        5.0,
+        pl2_max,
+        5.0,
+        initial.rapl_pl2_w.map(|v| v as f64).unwrap_or(pl2_max),
+        |v| format!("{:.0} W", v),
+    );
+    let has_pl2 = caps.has_rapl_pl2 && caps.rapl_pl2_max_w.is_some();
+    pl2.set_enabled(
+        has_pl2,
+        Some(if has_pl2 {
+            "Short-term burst package power limit (RAPL constraint_1 / PL2). Lower values reduce burst heat and fan noise; 90 W is the typical laptop default."
+        } else {
+            "Short-term RAPL PL2 limit (constraint_1) is not available on this system."
+        }),
+    );
+
+    // GPU & Battery controls
+    let gpu_available = caps.has_intel_gpu_freq
+        || caps.has_amd_gpu_dpm
+        || (caps.nvidia_min_w.is_some() && caps.nvidia_max_w.is_some());
+    let gpu = ChoiceSlider::choice(
+        "GPU Target",
+        &["Low Power", "Balanced", "High Performance"],
+        match initial.gpu_mode {
+            GpuMode::LowPower => 0,
+            GpuMode::Balanced => 1,
+            GpuMode::HighPerformance => 2,
+        },
+    );
+    gpu.set_enabled(
+        gpu_available,
+        Some(if gpu_available {
+            "Coarse GPU power/clock preset: Low Power caps iGPU and dGPU; Balanced is everyday; High Performance unlocks maximum clocks and power."
+        } else {
+            "No controllable GPU was detected on this system."
+        }),
+    );
+
+    let igpu_min = caps.intel_gpu_min_mhz.unwrap_or(350);
+    let igpu_max = caps.intel_gpu_max_mhz.unwrap_or(1150).max(igpu_min);
+    let has_igpu = caps.has_intel_gpu_freq
+        && caps.intel_gpu_min_mhz.is_some()
+        && caps.intel_gpu_max_mhz.is_some();
+    let igpu_initial = initial
+        .intel_gpu_max_mhz
+        .map(|v| v.clamp(igpu_min, igpu_max))
+        .unwrap_or_else(|| custom_gpu_target_mhz(initial.gpu_mode, igpu_min, igpu_max));
+    let igpu = AxiomSlider::new(
+        "iGPU Max Freq (MHz)",
+        igpu_min as f64,
+        igpu_max as f64,
+        10.0,
+        igpu_initial as f64,
+        |v| format!("{:.0} MHz", v),
+    );
+    igpu.set_enabled(
+        has_igpu,
+        Some(if has_igpu {
+            "Intel integrated GPU maximum frequency (gt_max_freq_mhz). Left (lower) saves battery; right (higher) unlocks peak GPU performance; the kernel rounds to the nearest achievable clock."
+        } else {
+            "Intel iGPU frequency control is only available on Intel integrated graphics."
+        }),
+    );
+
+    let igpu_floor_initial = initial
+        .intel_gpu_min_mhz
+        .map(|v| v.clamp(igpu_min, igpu_max))
+        .unwrap_or(igpu_min);
+    let igpu_min_s = AxiomSlider::new(
+        "iGPU Min Freq (MHz)",
+        igpu_min as f64,
+        igpu_max as f64,
+        10.0,
+        igpu_floor_initial as f64,
+        |v| format!("{:.0} MHz", v),
+    );
+    igpu_min_s.set_enabled(
+        has_igpu,
+        Some(if has_igpu {
+            "Intel integrated GPU minimum frequency (gt_min_freq_mhz). Left (lower) saves battery; right (higher) keeps the GPU responsive; clamped to the current max frequency."
+        } else {
+            "Intel iGPU frequency control is only available on Intel integrated graphics."
+        }),
+    );
+
     let nv_min = caps.nvidia_min_w.unwrap_or(15) as f64;
-    let nv_max = caps.nvidia_max_w.unwrap_or(50).max(caps.nvidia_min_w.unwrap_or(15)) as f64;
-    let nv_scale = Scale::with_range(Orientation::Horizontal, nv_min, nv_max.max(nv_min + 1.0), 1.0);
-    nv_scale.set_width_request(135);
-    nv_scale.set_draw_value(true);
-    nv_scale.set_value(initial.nvidia_pl_w.map(|v| v as f64).unwrap_or(nv_max));
-    nv_scale.set_sensitive(caps.nvidia_min_w.is_some() && caps.nvidia_max_w.is_some());
-    right_col.append(&compact_row("NVIDIA Limit (W)", &nv_scale));
-
-    // Battery Charge Limit (%)
-    let bat_dd = DropDown::new(
-        Some(StringList::new(&["(Default)", "60%", "80%", "100%"])),
-        gtk4::Expression::NONE,
+    let nv_max = caps.nvidia_max_w
+        .unwrap_or(50)
+        .max(caps.nvidia_min_w.unwrap_or(15)) as f64;
+    let has_nv = caps.nvidia_min_w.is_some() && caps.nvidia_max_w.is_some();
+    let nv = AxiomSlider::new(
+        "NVIDIA Limit (W)",
+        nv_min,
+        nv_max.max(nv_min + 1.0),
+        1.0,
+        initial.nvidia_pl_w.map(|v| v as f64).unwrap_or(nv_max),
+        |v| format!("{:.0} W", v),
     );
-    bat_dd.set_selected(match initial.battery_charge_limit_pct {
-        Some(60) => 1,
-        Some(80) => 2,
-        Some(100) => 3,
-        _ => 0,
-    });
-    bat_dd.set_sensitive(caps.has_charge_limit);
-    right_col.append(&compact_row("Battery Charge Limit", &bat_dd));
+    nv.set_enabled(
+        has_nv,
+        Some(if has_nv {
+            "NVIDIA GPU power cap applied with `nvidia-smi -pl`. Lower values cut heat and fan noise; clamped to the GPU's min–max limits."
+        } else {
+            "NVIDIA GPU power limit control requires nvidia-smi and a supported GPU."
+        }),
+    );
 
-    let mut aspm_items = vec!["(Keep)"];
-    for p in &caps.available_aspm_policies {
-        aspm_items.push(p.as_str());
-    }
-    let aspm_dd = DropDown::new(Some(StringList::new(&aspm_items)), gtk4::Expression::NONE);
-    if let Some(ref p) = initial.aspm_policy {
-        if let Some(pos) = caps.available_aspm_policies.iter().position(|x| x == p) {
-            aspm_dd.set_selected((pos + 1) as u32);
-        }
-    }
-    right_col.append(&compact_row("PCIe ASPM", &aspm_dd));
+    let bat_opts: Vec<(Option<u8>, String)> = if caps.charge_limit_conservation {
+        vec![
+            (Some(60), "60% (Conservation)".to_string()),
+            (None, "(Default)".to_string()),
+            (Some(100), "100%".to_string()),
+        ]
+    } else {
+        vec![
+            (Some(60), "60%".to_string()),
+            (Some(80), "80%".to_string()),
+            (None, "(Default)".to_string()),
+            (Some(100), "100%".to_string()),
+        ]
+    };
+    let bat_refs: Vec<&str> = bat_opts.iter().map(|(_, s)| s.as_str()).collect();
+    let bat_default = bat_opts
+        .iter()
+        .position(|(v, _)| v.is_none())
+        .unwrap_or(0);
+    let bat_idx = battery_option_index(
+        initial.battery_charge_limit_pct,
+        &bat_opts,
+        bat_default,
+    );
+    let bat = ChoiceSlider::choice("Battery Charge Limit", &bat_refs, bat_idx);
+    bat.set_enabled(
+        caps.has_charge_limit,
+        Some(if !caps.has_charge_limit {
+            "Battery charge limit is not exposed by this battery/firmware."
+        } else if caps.charge_limit_conservation {
+            "Lenovo Conservation Mode (≈60% cap). Left = 60% (battery longevity), middle = firmware default, right = 100% full capacity."
+        } else {
+            "Stops charging at the selected percentage. Left = 60% (longevity) → right = 100% (full runtime); (Default) leaves firmware control."
+        }),
+    );
 
-    let sata_vals = ["min_power", "med_power_with_dipm", "max_performance"];
-    let sata_dd = DropDown::new(Some(StringList::new(&sata_vals)), gtk4::Expression::NONE);
-    let sata_idx = sata_vals
+    let has_nvidia_pm = caps.has_nvidia_runtime_pm;
+    let dgpu_auto_initial = initial
+        .nvidia_autosuspend
+        .unwrap_or_else(|| crate::backend::hardware::read_nvidia_autosuspend().unwrap_or(false));
+    let dgpu_auto = ToggleTile::new("dGPU Autosuspend", dgpu_auto_initial);
+    dgpu_auto.set_enabled(
+        has_nvidia_pm,
+        Some(if has_nvidia_pm {
+            "Allows the NVIDIA GPU to suspend when idle (power/control=auto); saves battery. Off keeps the dGPU always on for lowest latency."
+        } else {
+            "No NVIDIA PCI runtime power control was detected on this system."
+        }),
+    );
+
+    // Storage & Kernel controls
+    let aspm_opts = order_available(
+        &caps.available_aspm_policies,
+        &["powersupersave", "powersave", "default", "performance"],
+    );
+    let aspm_refs: Vec<&str> = aspm_opts.iter().map(|s| s.as_str()).collect();
+    let aspm_default = default_choice_index(&aspm_opts, "default");
+    let aspm_idx = choice_index(&aspm_opts, initial.aspm_policy.as_deref(), aspm_default);
+    let aspm = ChoiceSlider::choice("PCIe ASPM", &aspm_refs, aspm_idx);
+    let aspm_available = caps.has_pcie_aspm && !aspm_opts.is_empty() && !aspm_unsupported;
+    aspm.set_enabled(
+        aspm_available,
+        Some(if aspm_unsupported {
+            "Firmware/kernel rejected PCIe ASPM policy changes (I/O error); this control is disabled on this system."
+        } else if aspm_available {
+            "PCIe Active State Power Management, left (powersupersave / most saving) → right (performance / lowest latency); default is balanced."
+        } else {
+            "PCIe ASPM policy control is not available on this system."
+        }),
+    );
+    if !aspm_available {
+        aspm.set_badge_override(Some(if aspm_unsupported {
+            "Firmware N/A"
+        } else {
+            "Unavailable"
+        }));
+    }
+
+    let sata_opts: Vec<String> = SATA_VALS.iter().map(|s| s.to_string()).collect();
+    let sata_refs: Vec<&str> = sata_opts.iter().map(|s| s.as_str()).collect();
+    let sata_idx = SATA_VALS
         .iter()
         .position(|&s| s == initial.sata_alpm.as_str())
         .unwrap_or(1);
-    sata_dd.set_selected(sata_idx as u32);
-    right_col.append(&compact_row("SATA ALPM", &sata_dd));
+    let sata = ChoiceSlider::choice("SATA ALPM", &sata_refs, sata_idx);
+    sata.set_enabled(
+        caps.has_sata_storage,
+        Some(if caps.has_sata_storage {
+            "SATA link power management, left (min_power / most saving) → right (max_performance / lowest latency); med_power_with_dipm is balanced. Empty AHCI ports may ignore changes."
+        } else {
+            "No SATA storage host was detected on this system."
+        }),
+    );
 
-    // Disk I/O Scheduler
-    let mut sched_items = vec!["(Keep)"];
-    for s in &caps.available_io_schedulers {
-        sched_items.push(s.as_str());
+    let sched_opts = order_available(
+        &caps.available_io_schedulers,
+        &["bfq", "mq-deadline", "kyber", "none"],
+    );
+    let sched_refs: Vec<&str> = sched_opts.iter().map(|s| s.as_str()).collect();
+    let sched_default = default_choice_index(&sched_opts, "mq-deadline");
+    let sched_idx = choice_index(&sched_opts, initial.io_scheduler.as_deref(), sched_default);
+    let sched = ChoiceSlider::choice("I/O Scheduler", &sched_refs, sched_idx);
+    sched.set_enabled(
+        !sched_opts.is_empty(),
+        Some(if sched_opts.is_empty() {
+            "No block device scheduler interface was found."
+        } else {
+            "Block device I/O scheduler, left (fair / low power) → right (lowest overhead / max performance)."
+        }),
+    );
+
+    let usb = ToggleTile::new("USB Save (No HID)", initial.usb_autosuspend);
+    usb.set_enabled(
+        caps.has_usb_buses,
+        Some(if caps.has_usb_buses {
+            "Enables USB autosuspend on non-HID devices; keyboards and mice are never suspended."
+        } else {
+            "No USB buses were detected on this system."
+        }),
+    );
+
+    let audio = ToggleTile::new("Audio Save", initial.audio_power_save);
+    audio.set_enabled(
+        caps.has_intel_hda_audio,
+        Some(if caps.has_intel_hda_audio {
+            "Enables Intel HDA audio power_save so the codec sleeps when idle."
+        } else {
+            "Intel HDA audio power_save control is not available."
+        }),
+    );
+
+    let wifi = ToggleTile::new("Wi-Fi Save", initial.wifi_power_save);
+    let wifi_available = caps.has_iw && caps.has_wifi_device;
+    wifi.set_enabled(
+        wifi_available,
+        Some(if !caps.has_wifi_device {
+            "No Wi-Fi device was detected on this system."
+        } else if !caps.has_iw {
+            "Install the `iw` tool to control Wi-Fi power save."
+        } else {
+            "Turns on Wi-Fi power_save via `iw`; reduces idle radio power."
+        }),
+    );
+
+    let wb = AxiomSlider::new(
+        "VM Writeback (cs)",
+        500.0,
+        6000.0,
+        500.0,
+        (6500.0 - initial.dirty_writeback_cs as f64).clamp(500.0, 6000.0),
+        |v| format!("{:.0} cs", 6500.0 - v),
+    );
+    wb.set_enabled(
+        caps.has_writeback,
+        Some(if caps.has_writeback {
+            "Dirty page writeback interval in centiseconds (1500 = 15s). Left (longer interval) saves power; right (shorter interval) writes back faster for performance and data safety."
+        } else {
+            "VM dirty writeback sysctl is not available."
+        }),
+    );
+
+    let swap = AxiomSlider::new(
+        "VM Swappiness",
+        1.0,
+        100.0,
+        1.0,
+        (101.0 - initial.swappiness as f64).clamp(1.0, 100.0),
+        |v| format!("{:.0}", 101.0 - v),
+    );
+    swap.set_enabled(
+        caps.has_swappiness,
+        Some(if caps.has_swappiness {
+            "How aggressively the kernel swaps anonymous memory (1–100). Left (higher swappiness) frees RAM earlier; right (lower swappiness) keeps apps in RAM for performance."
+        } else {
+            "VM swappiness sysctl is not available."
+        }),
+    );
+
+    let nmi = ToggleTile::new("NMI Watchdog", initial.nmi_watchdog);
+    nmi.set_enabled(
+        caps.has_nmi_watchdog,
+        Some(if caps.has_nmi_watchdog {
+            "Kernel NMI watchdog for detecting hard lockups; disabling saves a tiny amount of power and reduces wakeups."
+        } else {
+            "NMI watchdog sysctl is not available."
+        }),
+    );
+
+    // ---- Tab 1: CPU & Power (4 columns × 3 rows) ----
+    let cpu_page = GtkBox::new(Orientation::Vertical, 0);
+    cpu_page.set_hexpand(true);
+    cpu_page.set_vexpand(true);
+    let cpu_grid = tab_grid(4);
+    for (col, w) in [
+        as_widget(gov.root()),
+        as_widget(epp.root()),
+        as_widget(freq.root()),
+        as_widget(min_freq.root()),
+        as_widget(turbo.root()),
+        as_widget(cores.root()),
+        as_widget(uv.root()),
+        as_widget(epb.root()),
+        as_widget(hwp.root()),
+        as_widget(ee.root()),
+        as_widget(rapl.root()),
+        as_widget(pl2.root()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        prepare_tile(w);
+        cpu_grid.attach(w, (col % 4) as i32, (col / 4) as i32, 1, 1);
     }
-    let sched_dd = DropDown::new(Some(StringList::new(&sched_items)), gtk4::Expression::NONE);
-    if let Some(ref s) = initial.io_scheduler {
-        if let Some(pos) = caps.available_io_schedulers.iter().position(|x| x == s) {
-            sched_dd.set_selected((pos + 1) as u32);
+    cpu_page.append(&cpu_grid);
+
+    // ---- Tab 2: GPU & Battery (2 columns × 3 rows) ----
+    let gpu_page = GtkBox::new(Orientation::Vertical, 0);
+    gpu_page.set_hexpand(true);
+    gpu_page.set_vexpand(true);
+    let gpu_grid = tab_grid(2);
+    for (col, w) in [
+        as_widget(gpu.root()),
+        as_widget(igpu_min_s.root()),
+        as_widget(igpu.root()),
+        as_widget(nv.root()),
+        as_widget(bat.root()),
+        as_widget(dgpu_auto.root()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        prepare_tile(w);
+        gpu_grid.attach(w, (col % 2) as i32, (col / 2) as i32, 1, 1);
+    }
+    gpu_page.append(&gpu_grid);
+
+    // ---- Tab 3: Storage & Kernel (3 columns × 3 rows) ----
+    let storage_page = GtkBox::new(Orientation::Vertical, 0);
+    storage_page.set_hexpand(true);
+    storage_page.set_vexpand(true);
+    let storage_grid = tab_grid(3);
+    for (col, w) in [
+        as_widget(aspm.root()),
+        as_widget(sata.root()),
+        as_widget(sched.root()),
+        as_widget(usb.root()),
+        as_widget(audio.root()),
+        as_widget(wifi.root()),
+        as_widget(wb.root()),
+        as_widget(swap.root()),
+        as_widget(nmi.root()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        prepare_tile(w);
+        storage_grid.attach(w, (col % 3) as i32, (col / 3) as i32, 1, 1);
+    }
+    storage_page.append(&storage_grid);
+
+    stack.add_named(&cpu_page, Some("cpu"));
+    stack.add_named(&gpu_page, Some("gpu"));
+    stack.add_named(&storage_page, Some("storage"));
+    stack.set_visible_child_name("cpu");
+
+    for (idx, btn) in tab_buttons.iter().enumerate() {
+        let name = tab_specs[idx].1;
+        let desc = tab_specs[idx].2;
+        if idx == 0 {
+            btn.add_css_class("custom-tab-active");
         }
+        let stack_c = stack.clone();
+        let buttons_c = tab_buttons.clone();
+        let desc_c = tab_desc.clone();
+        btn.connect_clicked(move |_| {
+            stack_c.set_visible_child_name(name);
+            desc_c.set_label(desc);
+            for (i, b) in buttons_c.iter().enumerate() {
+                if i == idx {
+                    b.add_css_class("custom-tab-active");
+                } else {
+                    b.remove_css_class("custom-tab-active");
+                }
+            }
+        });
     }
-    sched_dd.set_sensitive(!caps.available_io_schedulers.is_empty());
-    right_col.append(&compact_row("Disk I/O Scheduler", &sched_dd));
 
-    let usb_sw = Switch::new();
-    usb_sw.set_active(initial.usb_autosuspend);
-    usb_sw.set_valign(Align::Center);
-    right_col.append(&compact_row("USB Save (No HID)", &usb_sw));
+    body.append(&tabs_bar);
+    body.append(&tab_desc);
+    body.append(&stack);
 
-    let audio_sw = Switch::new();
-    audio_sw.set_active(initial.audio_power_save);
-    audio_sw.set_valign(Align::Center);
-    right_col.append(&compact_row("Audio Save", &audio_sw));
-
-    let wifi_sw = Switch::new();
-    wifi_sw.set_active(initial.wifi_power_save);
-    wifi_sw.set_valign(Align::Center);
-    right_col.append(&compact_row("Wi-Fi Save", &wifi_sw));
-
-    let wb_scale = Scale::with_range(Orientation::Horizontal, 500.0, 6000.0, 500.0);
-    wb_scale.set_width_request(135);
-    wb_scale.set_draw_value(true);
-    wb_scale.set_value(initial.dirty_writeback_cs as f64);
-    right_col.append(&compact_row("Writeback (cs)", &wb_scale));
-
-    let swap_scale = Scale::with_range(Orientation::Horizontal, 10.0, 100.0, 10.0);
-    swap_scale.set_width_request(135);
-    swap_scale.set_draw_value(true);
-    swap_scale.set_value(initial.swappiness as f64);
-    right_col.append(&compact_row("VM Swappiness", &swap_scale));
-
-    let nmi_sw = Switch::new();
-    nmi_sw.set_active(initial.nmi_watchdog);
-    nmi_sw.set_valign(Align::Center);
-    right_col.append(&compact_row("NMI Watchdog", &nmi_sw));
-
-    cols.append(&left_col);
-    cols.append(&right_col);
-
-    // Scrollable 2-col area with hidden scrollbar, soft bottom fade, and floating action buttons.
-    let scroll = ScrolledWindow::builder()
-        .hscrollbar_policy(PolicyType::Never)
-        .vscrollbar_policy(PolicyType::External)
-        .min_content_height(155)
-        .propagate_natural_height(true)
-        .vexpand(true)
-        .css_classes(["hidden-scroll"])
-        .child(&cols)
-        .build();
-
-    let overlay = Overlay::new();
-    overlay.set_vexpand(true);
-    overlay.set_child(Some(&scroll));
-    let fade = GtkBox::new(Orientation::Vertical, 0);
-    fade.add_css_class("scroll-fade-bottom");
-    fade.set_height_request(44);
-    fade.set_valign(Align::End);
-    fade.set_can_target(false);
-    overlay.add_overlay(&fade);
-    body.append(&overlay);
-
-    // ---- Floating Overlay Actions (Presets + Reset + Apply) ----
+    // ---- Fixed footer: presets on the left, actions on the right ----
     let footer = GtkBox::new(Orientation::Horizontal, 8);
+    footer.add_css_class("custom-footer");
     footer.set_halign(Align::Fill);
-    footer.set_valign(Align::End);
     footer.set_hexpand(true);
-    footer.set_margin_start(8);
-    footer.set_margin_end(8);
-    footer.set_margin_bottom(6);
+    footer.set_valign(Align::Center);
 
     let presets_state: Rc<RefCell<Vec<SavedPreset>>> =
         Rc::new(RefCell::new(config::load_presets()));
@@ -356,6 +1024,8 @@ where
         gtk4::Expression::NONE,
     );
     preset_dd.set_tooltip_text(Some("Load a saved Custom Setup preset"));
+    preset_dd.add_css_class("preset-selector");
+    preset_dd.set_hexpand(true);
 
     let save_preset_btn = Button::with_label("Save");
     save_preset_btn.add_css_class("git-btn");
@@ -377,150 +1047,291 @@ where
 
     let suppress_preset_reset = Rc::new(Cell::new(false));
 
-    let footer_spacer = GtkBox::new(Orientation::Horizontal, 0);
-    footer_spacer.set_hexpand(true);
-
-    let reset_btn = Button::with_label("Reset Defaults");
+    let reset_btn = Button::with_label("Reset");
     reset_btn.add_css_class("git-btn");
-    reset_btn.connect_clicked(clone!(
-        @strong suppress_preset_reset,
-        @weak gov_dd, @weak epp_dd, @weak freq_scale, @weak min_freq_scale, @weak turbo_sw,
-        @weak cores_scale, @weak uv_scale, @weak rapl_scale, @weak epb_scale, @weak gpu_dd,
-        @weak nv_scale, @weak bat_dd, @weak aspm_dd, @weak sata_dd, @weak sched_dd,
-        @weak usb_sw, @weak audio_sw, @weak wifi_sw, @weak wb_scale, @weak swap_scale,
-        @weak nmi_sw, @weak preset_dd => move |_| {
-            suppress_preset_reset.set(true);
-            preset_dd.set_selected(0);
-            gov_dd.set_selected(0);
-            epp_dd.set_selected(0);
-            freq_scale.set_value(100.0);
-            min_freq_scale.set_value(20.0);
-            turbo_sw.set_active(true);
-            cores_scale.set_value(cores_max);
-            uv_scale.set_value(0.0);
-            rapl_scale.set_value(rapl_max);
-            epb_scale.set_value(6.0);
-            gpu_dd.set_selected(1);
-            nv_scale.set_value(nv_max);
-            bat_dd.set_selected(0);
-            aspm_dd.set_selected(0);
-            sata_dd.set_selected(1);
-            sched_dd.set_selected(0);
-            usb_sw.set_active(false);
-            audio_sw.set_active(true);
-            wifi_sw.set_active(false);
-            wb_scale.set_value(1500.0);
-            swap_scale.set_value(60.0);
-            nmi_sw.set_active(true);
-            suppress_preset_reset.set(false);
-        }
+    reset_btn.set_tooltip_text(Some("Reset all Custom Setup controls to defaults"));
+    let verify_btn = Button::with_label("Verify");
+    verify_btn.add_css_class("git-btn");
+    verify_btn.set_tooltip_text(Some(
+        "Read back the saved profile from sysfs/MSR and verify every applied control",
     ));
+
+    let footer_left = GtkBox::new(Orientation::Horizontal, 6);
+    footer_left.set_hexpand(true);
+    footer_left.set_valign(Align::Center);
+    let footer_right = GtkBox::new(Orientation::Horizontal, 6);
+    footer_right.set_valign(Align::Center);
+
+    {
+        let suppress = suppress_preset_reset.clone();
+        let preset_dd = preset_dd.clone();
+        let gov = gov.clone();
+        let epp = epp.clone();
+        let freq = freq.clone();
+        let min_freq = min_freq.clone();
+        let turbo = turbo.clone();
+        let cores = cores.clone();
+        let uv = uv.clone();
+        let rapl = rapl.clone();
+        let pl2 = pl2.clone();
+        let epb = epb.clone();
+        let hwp = hwp.clone();
+        let ee = ee.clone();
+        let gpu = gpu.clone();
+        let igpu = igpu.clone();
+        let igpu_min_s = igpu_min_s.clone();
+        let nv = nv.clone();
+        let bat = bat.clone();
+        let dgpu_auto = dgpu_auto.clone();
+        let aspm = aspm.clone();
+        let sata = sata.clone();
+        let sched = sched.clone();
+        let usb = usb.clone();
+        let audio = audio.clone();
+        let wifi = wifi.clone();
+        let wb = wb.clone();
+        let swap = swap.clone();
+        let nmi = nmi.clone();
+        reset_btn.connect_clicked(move |_| {
+            suppress.set(true);
+            preset_dd.set_selected(0);
+            gov.set_value(gov_default as f64);
+            epp.set_value(epp_default as f64);
+            freq.set_value(100.0);
+            min_freq.set_value(20.0);
+            turbo.set_active(true);
+            cores.set_value(cores_ceiling as f64);
+            uv.set_value(0.0);
+            rapl.set_value(rapl_max);
+            pl2.set_value(pl2_max);
+            epb.set_value(9.0);
+            hwp.set_active(false);
+            ee.set_active(false);
+            gpu.set_value(1.0);
+            igpu.set_value(custom_gpu_target_mhz(
+                GpuMode::Balanced,
+                igpu_min,
+                igpu_max,
+            ) as f64);
+            igpu_min_s.set_value(igpu_min as f64);
+            nv.set_value(nv_max);
+            bat.set_value(bat_default as f64);
+            dgpu_auto.set_active(false);
+            aspm.set_value(aspm_default as f64);
+            sata.set_value(1.0);
+            sched.set_value(sched_default as f64);
+            usb.set_active(false);
+            audio.set_active(true);
+            wifi.set_active(false);
+            wb.set_value(5000.0);
+            swap.set_value(41.0);
+            nmi.set_active(true);
+            suppress.set(false);
+        });
+    }
 
     let apply_btn = Button::with_label("Apply");
     apply_btn.add_css_class("boost-btn-style");
 
-    let govs_owned = caps.available_governors.clone();
-    let epps_owned = caps.available_epp.clone();
-    let aspms_owned = caps.available_aspm_policies.clone();
-    let scheds_owned = caps.available_io_schedulers.clone();
-    let has_rapl = caps.has_rapl_pl1;
-    let has_epb = caps.has_intel_epb;
-    let has_nv = caps.nvidia_min_w.is_some() && caps.nvidia_max_w.is_some();
+    let govs_owned = gov_opts.clone();
+    let epps_owned = epp_opts.clone();
+    let aspms_owned = aspm_opts.clone();
+    let scheds_owned = sched_opts.clone();
+    let bat_opts_owned = bat_opts.clone();
+    let has_nv_cfg = has_nv;
     let has_bat_lim = caps.has_charge_limit;
+    let has_igpu_cfg = has_igpu;
+    let has_pl2_cfg = has_pl2;
     let cpu_count = caps.cpu_count;
 
-    let read_cfg = Rc::new(clone!(
-        @weak gov_dd, @weak epp_dd, @weak freq_scale, @weak min_freq_scale, @weak turbo_sw,
-        @weak cores_scale, @weak uv_scale, @weak rapl_scale, @weak epb_scale, @weak gpu_dd,
-        @weak nv_scale, @weak bat_dd, @weak aspm_dd, @weak sata_dd, @weak sched_dd,
-        @weak usb_sw, @weak audio_sw, @weak wifi_sw, @weak wb_scale, @weak swap_scale,
-        @weak nmi_sw,
-        @strong govs_owned, @strong epps_owned, @strong aspms_owned, @strong scheds_owned =>
-        @default-return CustomConfig::default(),
+    let read_cfg: Rc<dyn Fn() -> CustomConfig> = Rc::new({
+        let govs_owned = govs_owned.clone();
+        let epps_owned = epps_owned.clone();
+        let aspms_owned = aspms_owned.clone();
+        let scheds_owned = scheds_owned.clone();
+        let bat_opts_owned = bat_opts_owned.clone();
+        let gov = gov.clone();
+        let epp = epp.clone();
+        let freq = freq.clone();
+        let min_freq = min_freq.clone();
+        let turbo = turbo.clone();
+        let cores = cores.clone();
+        let uv = uv.clone();
+        let rapl = rapl.clone();
+        let pl2 = pl2.clone();
+        let epb = epb.clone();
+        let hwp = hwp.clone();
+        let ee = ee.clone();
+        let gpu = gpu.clone();
+        let igpu = igpu.clone();
+        let igpu_min_s = igpu_min_s.clone();
+        let nv = nv.clone();
+        let bat = bat.clone();
+        let dgpu_auto = dgpu_auto.clone();
+        let aspm = aspm.clone();
+        let sata = sata.clone();
+        let sched = sched.clone();
+        let usb = usb.clone();
+        let audio = audio.clone();
+        let wifi = wifi.clone();
+        let wb = wb.clone();
+        let swap = swap.clone();
+        let nmi = nmi.clone();
         move || {
-            let governor = match gov_dd.selected() {
-                0 => None,
-                i => govs_owned.get((i - 1) as usize).cloned(),
+            let governor = if govs_owned.is_empty() {
+                None
+            } else {
+                govs_owned.get(gov.index()).cloned()
             };
-            let epp = match epp_dd.selected() {
-                0 => None,
-                i => epps_owned.get((i - 1) as usize).cloned(),
+            let epp_val = if epps_owned.is_empty() {
+                None
+            } else {
+                epps_owned.get(epp.index()).cloned()
             };
-            let aspm_policy = match aspm_dd.selected() {
-                0 => None,
-                i => aspms_owned.get((i - 1) as usize).cloned(),
+            let aspm_policy = if !aspm_available {
+                None
+            } else {
+                aspms_owned.get(aspm.index()).cloned()
             };
-            let io_scheduler = match sched_dd.selected() {
-                0 => None,
-                i => scheds_owned.get((i - 1) as usize).cloned(),
+            let io_scheduler = if scheds_owned.is_empty() {
+                None
+            } else {
+                scheds_owned.get(sched.index()).cloned()
             };
-            let gpu_mode = match gpu_dd.selected() {
+            let gpu_mode = match gpu.index() {
                 0 => GpuMode::LowPower,
                 2 => GpuMode::HighPerformance,
                 _ => GpuMode::Balanced,
             };
-            let sata_alpm = sata_vals
-                .get(sata_dd.selected() as usize)
+            let sata_alpm = SATA_VALS
+                .get(sata.index())
                 .copied()
                 .unwrap_or("med_power_with_dipm")
                 .to_string();
             let battery_charge_limit_pct = if has_bat_lim {
-                match bat_dd.selected() {
-                    1 => Some(60),
-                    2 => Some(80),
-                    3 => Some(100),
-                    _ => None,
-                }
+                bat_opts_owned
+                    .get(bat.index())
+                    .and_then(|(value, _)| *value)
             } else {
                 None
             };
-
-            let selected_cores = cores_scale.value().round() as usize;
+            let selected_cores = cores.value().round() as usize;
             let max_online_cores = if selected_cores >= cpu_count {
                 0
             } else {
                 selected_cores
             };
-
             CustomConfig {
                 governor,
-                epp,
-                max_freq_pct: freq_scale.value().round() as u8,
-                min_freq_pct: min_freq_scale.value().round() as u8,
-                turbo_enabled: turbo_sw.is_active(),
+                epp: epp_val,
+                max_freq_pct: freq.value().round() as u8,
+                min_freq_pct: min_freq.value().round() as u8,
+                turbo_enabled: turbo.is_active(),
                 max_online_cores,
-                undervolt_mv: uv_scale.value().round() as i32,
+                undervolt_mv: if msr_ok {
+                    -(uv.value().round() as i32)
+                } else {
+                    0
+                },
                 gpu_mode,
                 aspm_policy,
                 sata_alpm,
-                usb_autosuspend: usb_sw.is_active(),
-                audio_power_save: audio_sw.is_active(),
-                wifi_power_save: wifi_sw.is_active(),
-                dirty_writeback_cs: wb_scale.value().round() as u32,
-                nmi_watchdog: nmi_sw.is_active(),
-                swappiness: swap_scale.value().round() as u8,
-                rapl_pl1_w: has_rapl.then(|| rapl_scale.value().round() as u32),
-                nvidia_pl_w: has_nv.then(|| nv_scale.value().round() as u32),
+                usb_autosuspend: usb.is_active(),
+                audio_power_save: audio.is_active(),
+                wifi_power_save: wifi.is_active(),
+                dirty_writeback_cs: (6500.0 - wb.value()).round().clamp(500.0, 6000.0) as u32,
+                nmi_watchdog: nmi.is_active(),
+                swappiness: (101.0 - swap.value()).round().clamp(1.0, 100.0) as u8,
+                rapl_pl1_w: has_rapl.then(|| rapl.value().round() as u32),
+                rapl_pl2_w: has_pl2_cfg.then(|| pl2.value().round() as u32),
+                intel_gpu_max_mhz: has_igpu_cfg.then(|| igpu.value().round() as u32),
+                intel_gpu_min_mhz: has_igpu_cfg.then(|| {
+                    (igpu_min_s.value().round() as u32)
+                        .min(igpu.value().round() as u32)
+                        .clamp(igpu_min, igpu_max)
+                }),
+                nvidia_autosuspend: has_nvidia_pm.then(|| dgpu_auto.is_active()),
+                nvidia_pl_w: has_nv_cfg.then(|| nv.value().round() as u32),
                 battery_charge_limit_pct,
-                intel_epb: has_epb.then(|| epb_scale.value().round() as u8),
+                intel_epb: has_epb.then(|| (15.0 - epb.value()).round().clamp(0.0, 15.0) as u8),
                 io_scheduler,
+                hwp_dynamic_boost: has_hwp_boost.then(|| hwp.is_active()),
+                intel_energy_efficiency: has_energy_efficiency.then(|| ee.is_active()),
             }
             .clamped(cpu_count)
         }
-    ));
+    });
+
+    // GPU Target presets also drive the fine-grained iGPU frequency slider.
+    {
+        let igpu = igpu.clone();
+        gpu.connect_changed(move |idx| {
+            if !has_igpu_cfg {
+                return;
+            }
+            let mode = match idx.round() as i32 {
+                0 => GpuMode::LowPower,
+                2 => GpuMode::HighPerformance,
+                _ => GpuMode::Balanced,
+            };
+            igpu.set_value(custom_gpu_target_mhz(mode, igpu_min, igpu_max) as f64);
+        });
+    }
+    {
+        let min_s = igpu_min_s.clone();
+        igpu.connect_changed(move |maxv| {
+            if min_s.value() > maxv {
+                min_s.set_value(maxv);
+            }
+        });
+    }
+    {
+        let max_s = igpu.clone();
+        igpu_min_s.connect_changed(move |minv| {
+            if minv > max_s.value() {
+                max_s.set_value(minv);
+            }
+        });
+    }
 
     // Selecting a saved preset loads all its fields into the UI widgets.
-    preset_dd.connect_selected_notify(clone!(
-        @strong presets_state,
-        @strong suppress_preset_reset,
-        @weak preset_action_stack,
-        @weak gov_dd, @weak epp_dd, @weak freq_scale, @weak min_freq_scale, @weak turbo_sw,
-        @weak cores_scale, @weak uv_scale, @weak rapl_scale, @weak epb_scale, @weak gpu_dd,
-        @weak nv_scale, @weak bat_dd, @weak aspm_dd, @weak sata_dd, @weak sched_dd,
-        @weak usb_sw, @weak audio_sw, @weak wifi_sw, @weak wb_scale, @weak swap_scale,
-        @weak nmi_sw,
-        @strong govs_owned, @strong epps_owned, @strong aspms_owned, @strong scheds_owned =>
-        move |dd| {
+    {
+        let presets_state = presets_state.clone();
+        let suppress = suppress_preset_reset.clone();
+        let preset_action_stack = preset_action_stack.clone();
+        let gov = gov.clone();
+        let epp = epp.clone();
+        let freq = freq.clone();
+        let min_freq = min_freq.clone();
+        let turbo = turbo.clone();
+        let cores = cores.clone();
+        let uv = uv.clone();
+        let rapl = rapl.clone();
+        let pl2 = pl2.clone();
+        let epb = epb.clone();
+        let hwp = hwp.clone();
+        let ee = ee.clone();
+        let gpu = gpu.clone();
+        let igpu = igpu.clone();
+        let igpu_min_s = igpu_min_s.clone();
+        let nv = nv.clone();
+        let bat = bat.clone();
+        let dgpu_auto = dgpu_auto.clone();
+        let aspm = aspm.clone();
+        let sata = sata.clone();
+        let sched = sched.clone();
+        let usb = usb.clone();
+        let audio = audio.clone();
+        let wifi = wifi.clone();
+        let wb = wb.clone();
+        let swap = swap.clone();
+        let nmi = nmi.clone();
+        let govs_owned = govs_owned.clone();
+        let epps_owned = epps_owned.clone();
+        let aspms_owned = aspms_owned.clone();
+        let scheds_owned = scheds_owned.clone();
+        let bat_opts_owned = bat_opts_owned.clone();
+        preset_dd.connect_selected_notify(move |dd| {
             let sel = dd.selected();
             preset_action_stack.set_visible_child_name(if sel > 0 { "delete" } else { "save" });
             if sel == 0 {
@@ -532,76 +1343,73 @@ where
             };
             let cfg = &preset.config;
 
-            suppress_preset_reset.set(true);
-            gov_dd.set_selected(
-                cfg.governor
-                    .as_ref()
-                    .and_then(|g| govs_owned.iter().position(|x| x == g))
-                    .map(|p| (p + 1) as u32)
-                    .unwrap_or(0),
-            );
-            epp_dd.set_selected(
-                cfg.epp
-                    .as_ref()
-                    .and_then(|e| epps_owned.iter().position(|x| x == e))
-                    .map(|p| (p + 1) as u32)
-                    .unwrap_or(0),
-            );
-            freq_scale.set_value(cfg.max_freq_pct as f64);
-            min_freq_scale.set_value(cfg.min_freq_pct as f64);
-            turbo_sw.set_active(cfg.turbo_enabled);
+            suppress.set(true);
+            gov.set_value(choice_index(&govs_owned, cfg.governor.as_deref(), gov_default) as f64);
+            epp.set_value(choice_index(&epps_owned, cfg.epp.as_deref(), epp_default) as f64);
+            freq.set_value(cfg.max_freq_pct as f64);
+            min_freq.set_value(cfg.min_freq_pct as f64);
+            turbo.set_active(cfg.turbo_enabled);
             let target_cores = if cfg.max_online_cores == 0 {
                 cpu_count
             } else {
-                cfg.max_online_cores.clamp(cpu_count.min(2), cpu_count.max(1))
+                let floor = cpu_count.clamp(1, 2);
+                cfg.max_online_cores.clamp(floor, cpu_count.max(1))
             };
-            cores_scale.set_value(target_cores as f64);
-            uv_scale.set_value(cfg.undervolt_mv as f64);
-            rapl_scale.set_value(cfg.rapl_pl1_w.map(|v| v as f64).unwrap_or(rapl_max));
-            epb_scale.set_value(cfg.intel_epb.unwrap_or(6) as f64);
-            gpu_dd.set_selected(match cfg.gpu_mode {
-                GpuMode::LowPower => 0,
-                GpuMode::Balanced => 1,
-                GpuMode::HighPerformance => 2,
-            });
-            nv_scale.set_value(cfg.nvidia_pl_w.map(|v| v as f64).unwrap_or(nv_max));
-            bat_dd.set_selected(match cfg.battery_charge_limit_pct {
-                Some(60) => 1,
-                Some(80) => 2,
-                Some(100) => 3,
-                _ => 0,
-            });
-            aspm_dd.set_selected(
-                cfg.aspm_policy
-                    .as_ref()
-                    .and_then(|p| aspms_owned.iter().position(|x| x == p))
-                    .map(|p| (p + 1) as u32)
-                    .unwrap_or(0),
+            cores.set_value(target_cores as f64);
+            uv.set_value(
+                (-cfg.undervolt_mv)
+                    .clamp(0, -crate::backend::undervolt::MIN_UNDERVOLT_MV)
+                    as f64,
             );
-            sata_dd.set_selected(
-                sata_vals
+            rapl.set_value(cfg.rapl_pl1_w.map(|v| v as f64).unwrap_or(rapl_max));
+            pl2.set_value(cfg.rapl_pl2_w.map(|v| v as f64).unwrap_or(pl2_max));
+            epb.set_value((15 - cfg.intel_epb.unwrap_or(6).min(15)) as f64);
+            hwp.set_active(cfg.hwp_dynamic_boost.unwrap_or(false));
+            ee.set_active(cfg.intel_energy_efficiency.unwrap_or(false));
+            gpu.set_value(match cfg.gpu_mode {
+                GpuMode::LowPower => 0.0,
+                GpuMode::Balanced => 1.0,
+                GpuMode::HighPerformance => 2.0,
+            });
+            igpu.set_value(
+                cfg.intel_gpu_max_mhz
+                    .map(|v| v.clamp(igpu_min, igpu_max))
+                    .unwrap_or_else(|| custom_gpu_target_mhz(cfg.gpu_mode, igpu_min, igpu_max))
+                    as f64,
+            );
+            igpu_min_s.set_value(
+                cfg.intel_gpu_min_mhz
+                    .map(|v| v.clamp(igpu_min, igpu_max))
+                    .unwrap_or(igpu_min) as f64,
+            );
+            nv.set_value(cfg.nvidia_pl_w.map(|v| v as f64).unwrap_or(nv_max));
+            bat.set_value(
+                battery_option_index(
+                    cfg.battery_charge_limit_pct,
+                    &bat_opts_owned,
+                    bat_default,
+                ) as f64,
+            );
+            dgpu_auto.set_active(cfg.nvidia_autosuspend.unwrap_or(false));
+            aspm.set_value(choice_index(&aspms_owned, cfg.aspm_policy.as_deref(), aspm_default) as f64);
+            sata.set_value(
+                SATA_VALS
                     .iter()
                     .position(|&s| s == cfg.sata_alpm.as_str())
-                    .unwrap_or(1) as u32,
+                    .unwrap_or(1) as f64,
             );
-            sched_dd.set_selected(
-                cfg.io_scheduler
-                    .as_ref()
-                    .and_then(|s| scheds_owned.iter().position(|x| x == s))
-                    .map(|p| (p + 1) as u32)
-                    .unwrap_or(0),
-            );
-            usb_sw.set_active(cfg.usb_autosuspend);
-            audio_sw.set_active(cfg.audio_power_save);
-            wifi_sw.set_active(cfg.wifi_power_save);
-            wb_scale.set_value(cfg.dirty_writeback_cs as f64);
-            swap_scale.set_value(cfg.swappiness as f64);
-            nmi_sw.set_active(cfg.nmi_watchdog);
-            suppress_preset_reset.set(false);
-        }
-    ));
+            sched.set_value(choice_index(&scheds_owned, cfg.io_scheduler.as_deref(), sched_default) as f64);
+            usb.set_active(cfg.usb_autosuspend);
+            audio.set_active(cfg.audio_power_save);
+            wifi.set_active(cfg.wifi_power_save);
+            wb.set_value((6500.0 - cfg.dirty_writeback_cs as f64).clamp(500.0, 6000.0));
+            swap.set_value((101.0 - cfg.swappiness as f64).clamp(1.0, 100.0));
+            nmi.set_active(cfg.nmi_watchdog);
+            suppress.set(false);
+        });
+    }
 
-    // Auto-clear selected preset back to "Presets..." whenever the user manually edits any control.
+    // Auto-clear selected preset back to "Presets..." whenever the user edits any control.
     let mark_dirty = {
         let sup = suppress_preset_reset.clone();
         let dd_w = preset_dd.downgrade();
@@ -615,113 +1423,109 @@ where
             }
         })
     };
-    for dd in [&gov_dd, &epp_dd, &gpu_dd, &bat_dd, &aspm_dd, &sata_dd, &sched_dd] {
-        let md = mark_dirty.clone();
-        dd.connect_selected_notify(move |_| md());
-    }
-    for sc in [
-        &freq_scale,
-        &min_freq_scale,
-        &cores_scale,
-        &uv_scale,
-        &rapl_scale,
-        &epb_scale,
-        &nv_scale,
-        &wb_scale,
-        &swap_scale,
+    for ctrl in [
+        &gov, &epp, &freq, &min_freq, &cores, &uv, &epb, &rapl, &pl2, &gpu, &igpu, &igpu_min_s,
+        &nv, &bat, &aspm, &sata, &sched, &wb, &swap,
     ] {
         let md = mark_dirty.clone();
-        sc.connect_value_changed(move |_| md());
+        ctrl.connect_changed(move |_| md());
     }
-    for sw in [&turbo_sw, &usb_sw, &audio_sw, &wifi_sw, &nmi_sw] {
+    for ctrl in [&turbo, &hwp, &ee, &usb, &audio, &wifi, &nmi, &dgpu_auto] {
         let md = mark_dirty.clone();
-        sw.connect_active_notify(move |_| md());
+        ctrl.connect_changed(move |_| md());
     }
 
     // Save current settings as a named preset.
-    save_preset_btn.connect_clicked(clone!(
-        @strong read_cfg, @strong presets_state, @weak preset_dd => move |btn| {
-            let cfg = read_cfg();
-            let dialog = Window::builder()
-                .title("Save Preset")
-                .modal(true)
-                .default_width(340)
-                .default_height(150)
-                .resizable(false)
-                .build();
-            dialog.add_css_class("auth-win");
-            if let Some(root) = btn.root().and_then(|r| r.downcast::<Window>().ok()) {
-                dialog.set_transient_for(Some(&root));
-            }
-
-            let vbox = GtkBox::new(Orientation::Vertical, 12);
-            vbox.set_margin_top(20);
-            vbox.set_margin_bottom(20);
-            vbox.set_margin_start(20);
-            vbox.set_margin_end(20);
-
-            vbox.append(
-                &Label::builder()
-                    .label("Save Custom Preset")
-                    .css_classes(["auth-title"])
-                    .halign(Align::Center)
-                    .build(),
-            );
-            let entry = Entry::builder()
-                .placeholder_text("Preset name (e.g. Gaming, Travel)")
-                .css_classes(["auth-entry"])
-                .build();
-
-            let row = GtkBox::new(Orientation::Horizontal, 8);
-            row.set_halign(Align::End);
-            let cancel = Button::with_label("Cancel");
-            cancel.add_css_class("git-btn");
-            cancel.connect_clicked(clone!(@weak dialog => move |_| dialog.close()));
-            let ok = Button::with_label("Save");
-            ok.add_css_class("boost-btn-style");
-
-            let do_save = clone!(
-                @weak dialog, @weak entry, @weak preset_dd, @strong presets_state, @strong cfg =>
-                move || {
-                    let name = entry.text().trim().to_string();
-                    if name.is_empty() {
-                        return;
-                    }
-                    let updated = config::upsert_preset(&name, cfg.clone());
-                    let idx = updated
-                        .iter()
-                        .position(|p| p.name.eq_ignore_ascii_case(&name))
-                        .map(|i| (i + 1) as u32)
-                        .unwrap_or(0);
-                    *presets_state.borrow_mut() = updated;
-                    let mut names = vec!["Presets...".to_string()];
-                    for p in presets_state.borrow().iter() {
-                        names.push(p.name.clone());
-                    }
-                    let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
-                    preset_dd.set_model(Some(&StringList::new(&refs)));
-                    preset_dd.set_selected(idx);
-                    dialog.close();
+    {
+        let read_cfg = read_cfg.clone();
+        let presets_state = presets_state.clone();
+        let preset_dd = preset_dd.clone();
+        save_preset_btn.connect_clicked(clone!(
+            @weak preset_dd, @strong read_cfg, @strong presets_state => move |btn| {
+                let cfg = read_cfg();
+                let dialog = Window::builder()
+                    .title("Save Preset")
+                    .modal(true)
+                    .default_width(340)
+                    .default_height(150)
+                    .resizable(false)
+                    .build();
+                dialog.add_css_class("auth-win");
+                if let Some(root) = btn.root().and_then(|r| r.downcast::<Window>().ok()) {
+                    dialog.set_transient_for(Some(&root));
                 }
-            );
 
-            let do_save_enter = do_save.clone();
-            entry.connect_activate(move |_| do_save_enter());
-            ok.connect_clicked(move |_| do_save());
+                let vbox = GtkBox::new(Orientation::Vertical, 12);
+                vbox.set_margin_top(20);
+                vbox.set_margin_bottom(20);
+                vbox.set_margin_start(20);
+                vbox.set_margin_end(20);
 
-            row.append(&cancel);
-            row.append(&ok);
-            vbox.append(&entry);
-            vbox.append(&row);
-            dialog.set_child(Some(&vbox));
-            dialog.present();
-            entry.grab_focus();
-        }
-    ));
+                vbox.append(
+                    &Label::builder()
+                        .label("Save Custom Preset")
+                        .css_classes(["auth-title"])
+                        .halign(Align::Center)
+                        .build(),
+                );
+                let entry = Entry::builder()
+                    .placeholder_text("Preset name (e.g. Gaming, Travel)")
+                    .css_classes(["auth-entry"])
+                    .build();
+
+                let row = GtkBox::new(Orientation::Horizontal, 8);
+                row.set_halign(Align::End);
+                let cancel = Button::with_label("Cancel");
+                cancel.add_css_class("git-btn");
+                cancel.connect_clicked(clone!(@weak dialog => move |_| dialog.close()));
+                let ok = Button::with_label("Save");
+                ok.add_css_class("boost-btn-style");
+
+                let do_save = clone!(
+                    @weak dialog, @weak entry, @weak preset_dd, @strong presets_state, @strong cfg =>
+                    move || {
+                        let name = entry.text().trim().to_string();
+                        if name.is_empty() {
+                            return;
+                        }
+                        let updated = config::upsert_preset(&name, cfg.clone());
+                        let idx = updated
+                            .iter()
+                            .position(|p| p.name.eq_ignore_ascii_case(&name))
+                            .map(|i| (i + 1) as u32)
+                            .unwrap_or(0);
+                        *presets_state.borrow_mut() = updated;
+                        let mut names = vec!["Presets...".to_string()];
+                        for p in presets_state.borrow().iter() {
+                            names.push(p.name.clone());
+                        }
+                        let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+                        preset_dd.set_model(Some(&StringList::new(&refs)));
+                        preset_dd.set_selected(idx);
+                        dialog.close();
+                    }
+                );
+
+                let do_save_enter = do_save.clone();
+                entry.connect_activate(move |_| do_save_enter());
+                ok.connect_clicked(move |_| do_save());
+
+                row.append(&cancel);
+                row.append(&ok);
+                vbox.append(&entry);
+                vbox.append(&row);
+                dialog.set_child(Some(&vbox));
+                dialog.present();
+                entry.grab_focus();
+            }
+        ));
+    }
 
     // Delete currently selected preset.
-    del_preset_btn.connect_clicked(clone!(
-        @strong presets_state, @weak preset_dd => move |_| {
+    {
+        let presets_state = presets_state.clone();
+        let preset_dd = preset_dd.clone();
+        del_preset_btn.connect_clicked(move |_| {
             let sel = preset_dd.selected();
             if sel == 0 {
                 return;
@@ -741,33 +1545,124 @@ where
                 preset_dd.set_model(Some(&StringList::new(&refs)));
                 preset_dd.set_selected(0);
             }
-        }
-    ));
+        });
+    }
 
-    apply_btn.connect_clicked(move |_| {
-        let cfg = read_cfg();
-        if let Ok(mut mgr) = BackendManager::global().lock() {
-            mgr.set_custom_config(cfg);
-        }
-        on_apply();
-    });
+    {
+        let read_cfg = read_cfg.clone();
+        apply_btn.connect_clicked(move |_| {
+            let cfg = read_cfg();
+            if let Ok(mut mgr) = BackendManager::global().lock() {
+                mgr.set_custom_config(cfg);
+            }
+            on_apply();
+        });
+    }
 
-    footer.append(&preset_dd);
-    footer.append(&preset_action_stack);
-    footer.append(&footer_spacer);
-    footer.append(&reset_btn);
-    footer.append(&apply_btn);
-    overlay.add_overlay(&footer);
-
-    body_revealer.set_child(Some(&body));
-    panel.append(&body_revealer);
-
-    collapse_btn.connect_clicked(clone!(@weak panel, @weak body_revealer, @weak collapse_btn => move |_| {
-        let next = !body_revealer.reveals_child();
-        body_revealer.set_reveal_child(next);
-        panel.set_vexpand(next);
-        collapse_btn.set_label(if next { "▾" } else { "▸" });
+    verify_btn.connect_clicked(clone!(@weak verify_btn => move |_| {
+        let parent = verify_btn.root().and_then(|r| r.downcast::<Window>().ok());
+        open_verify_dialog(parent);
     }));
 
+    footer_left.append(&preset_dd);
+    footer_left.append(&preset_action_stack);
+    footer_right.append(&reset_btn);
+    footer_right.append(&verify_btn);
+    footer_right.append(&apply_btn);
+    footer.append(&footer_left);
+    footer.append(&footer_right);
+    body.append(&footer);
+    panel.append(&body);
+
     (panel, active_badge)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn battery_option_index_maps_defaults_and_thresholds() {
+        let standard = vec![
+            (Some(60), "60%".to_string()),
+            (Some(80), "80%".to_string()),
+            (None, "(Default)".to_string()),
+            (Some(100), "100%".to_string()),
+        ];
+        assert_eq!(battery_option_index(None, &standard, 2), 2);
+        assert_eq!(battery_option_index(Some(60), &standard, 2), 0);
+        assert_eq!(battery_option_index(Some(80), &standard, 2), 1);
+        assert_eq!(battery_option_index(Some(100), &standard, 2), 3);
+        assert_eq!(battery_option_index(Some(70), &standard, 2), 0);
+        let conservation = vec![
+            (Some(60), "60% (Conservation)".to_string()),
+            (None, "(Default)".to_string()),
+            (Some(100), "100%".to_string()),
+        ];
+        assert_eq!(battery_option_index(None, &conservation, 1), 1);
+        assert_eq!(battery_option_index(Some(60), &conservation, 1), 0);
+        assert_eq!(battery_option_index(Some(100), &conservation, 1), 2);
+    }
+
+    #[test]
+    fn choice_tracks_are_ordered_save_to_performance() {
+        let governors = vec!["performance".to_string(), "powersave".to_string()];
+        let ordered = order_available(
+            &governors,
+            &["powersave", "conservative", "ondemand", "schedutil", "performance"],
+        );
+        assert_eq!(ordered, vec!["powersave", "performance"]);
+        assert_eq!(default_choice_index(&ordered, "powersave"), 0);
+        assert_eq!(choice_index(&ordered, Some("performance"), 0), 1);
+        assert_eq!(choice_index(&ordered, None, 0), 0);
+
+        let epp = vec![
+            "default".to_string(),
+            "performance".to_string(),
+            "balance_performance".to_string(),
+            "balance_power".to_string(),
+            "power".to_string(),
+        ];
+        let ordered_epp = order_available(
+            &epp,
+            &[
+                "power",
+                "balance_power",
+                "default",
+                "balance_performance",
+                "performance",
+            ],
+        );
+        assert_eq!(
+            ordered_epp,
+            vec![
+                "power",
+                "balance_power",
+                "default",
+                "balance_performance",
+                "performance"
+            ]
+        );
+        assert_eq!(default_choice_index(&ordered_epp, "default"), 2);
+
+        let aspm = vec![
+            "default".to_string(),
+            "performance".to_string(),
+            "powersave".to_string(),
+            "powersupersave".to_string(),
+        ];
+        let ordered_aspm =
+            order_available(&aspm, &["powersupersave", "powersave", "default", "performance"]);
+        assert_eq!(
+            ordered_aspm,
+            vec!["powersupersave", "powersave", "default", "performance"]
+        );
+    }
+
+    #[test]
+    fn custom_gpu_targets_match_apply_math() {
+        assert_eq!(custom_gpu_target_mhz(GpuMode::LowPower, 350, 1150), 870);
+        assert_eq!(custom_gpu_target_mhz(GpuMode::Balanced, 350, 1150), 1070);
+        assert_eq!(custom_gpu_target_mhz(GpuMode::HighPerformance, 350, 1150), 1150);
+    }
 }

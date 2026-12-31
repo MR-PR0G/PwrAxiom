@@ -1,0 +1,14 @@
+[Unit]
+Description=Power Axiom reapply saved profile at boot
+Documentation=https://github.com/MR-PR0G/PwrAxiom
+After=multi-user.target power-profiles-daemon.service systemd-modules-load.service
+
+[Service]
+Type=oneshot
+ExecStartPre=-/bin/sh -c 'modprobe msr 2>/dev/null || true; [ -w /sys/module/msr/parameters/allow_writes ] && echo on > /sys/module/msr/parameters/allow_writes 2>/dev/null || true'
+ExecStart=/usr/local/bin/pwraxiom --reapply
+RemainAfterExit=yes
+TimeoutStartSec=60
+
+[Install]
+WantedBy=multi-user.target

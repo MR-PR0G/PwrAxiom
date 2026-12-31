@@ -155,6 +155,17 @@ window.light-theme .scroll-fade-bottom {
 .expander-header > title > label {
     font-weight: 800;
     font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.9px;
+}
+
+.expander-header > box,
+.expander-header label,
+.expander-header dropdown,
+.expander-header entry {
+    text-transform: none;
+    letter-spacing: 0px;
+    font-weight: 500;
 }
 
 .power-battery-card {
@@ -261,7 +272,7 @@ window.light-theme .power-battery-card {
 }
 
 .mini-core-val {
-    font-size: 10.5px;
+    font-size: 11px;
     color: #ffffff;
     font-weight: bold;
 }
@@ -275,7 +286,6 @@ window.light-theme .power-battery-card {
 .mem-bar progress {
     background-image: none;
     background-color: @primary_color;
-    border: none;
     border-radius: 6px;
     min-height: 10px;
 }
@@ -324,7 +334,6 @@ window.light-theme .power-battery-card {
     min-width: 40px;
     background-image: none;
     background-color: rgba(255,255,255,0.08);
-    border: none;
     border-radius: 12px;
 }
 
@@ -333,7 +342,6 @@ window.light-theme .power-battery-card {
     min-height: 0;
     background-image: none;
     background-color: @primary_color;
-    border: none;
     border-radius: 12px;
 }
 
@@ -383,7 +391,7 @@ window.light-theme .power-battery-card {
     min-height: 0;
     min-width: 0;
     color: #5b6678;
-    font-size: 10.5px;
+    font-size: 11px;
     font-weight: 600;
     text-decoration: none;
     transition: color 0.15s ease;
@@ -473,7 +481,7 @@ window.light-theme .power-battery-card {
     background-color: #090c11;
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 16px;
-    padding: 10px 14px;
+    padding: 3px 8px;
     box-shadow: 0 8px 22px rgba(0, 0, 0, 0.55);
 }
 
@@ -686,7 +694,49 @@ window.light-theme .power-battery-card {
     border: 1px solid @secondary_color;
     color: #ffffff;
     border-radius: 10px;
-    padding: 6px;
+    padding: 6px 10px;
+    font-weight: 500;
+    letter-spacing: 0px;
+    text-transform: none;
+}
+
+.countdown-bar trough {
+    background-color: rgba(255, 255, 255, 0.08);
+    border-radius: 4px;
+    min-height: 4px;
+}
+
+.countdown-bar progress {
+    background-image: none;
+    background-color: @primary_color;
+    border-radius: 4px;
+    min-height: 4px;
+}
+
+.splash-box {
+    padding: 28px 34px;
+}
+
+.splash-title {
+    font-size: 20px;
+    font-weight: 800;
+    letter-spacing: 3px;
+    color: @primary_color;
+}
+
+.splash-sub {
+    font-size: 11px;
+    font-weight: 500;
+    letter-spacing: 0.4px;
+    color: #7c8a99;
+}
+
+window.light-theme .splash-sub {
+    color: #475569;
+}
+
+window.light-theme .countdown-bar trough {
+    background-color: rgba(15, 23, 42, 0.14);
 }
 
 .app-info-container {
@@ -762,8 +812,8 @@ switch {
     border: 1px solid rgba(255, 255, 255, 0.16);
     border-radius: 9999px;
     padding: 2px;
-    min-width: 44px;
-    min-height: 24px;
+    min-width: 38px;
+    min-height: 20px;
     transition: background-color 0.15s ease, border-color 0.15s ease;
 }
 
@@ -776,17 +826,15 @@ switch:checked {
 switch slider {
     background-image: none;
     background-color: #ffffff;
-    border: none;
     border-radius: 9999px;
-    min-width: 18px;
-    min-height: 18px;
+    min-width: 16px;
+    min-height: 16px;
     box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
 }
 
 scale trough {
     background-image: none;
     background-color: rgba(255, 255, 255, 0.12);
-    border: none;
     border-radius: 9999px;
     min-height: 6px;
 }
@@ -794,8 +842,8 @@ scale trough {
 scale highlight {
     background-image: none;
     background-color: @primary_color;
-    border: none;
     border-radius: 9999px;
+    min-height: 6px;
 }
 
 scale slider {
@@ -805,7 +853,7 @@ scale slider {
     border-radius: 9999px;
     min-width: 16px;
     min-height: 16px;
-    margin: -5px;
+    margin: 0;
     box-shadow: 0 1px 5px rgba(0, 0, 0, 0.45);
     transition: box-shadow 0.15s ease;
 }
@@ -838,4 +886,316 @@ scrollbar slider {
 
 scrollbar slider:hover {
     background-color: @primary_color;
+}
+
+/* ================= MODERN CUSTOM SETUP TABS & AXIOM CONTROLS ================= */
+.custom-tabs-bar {
+    background-color: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 12px;
+    padding: 2px;
+    margin-top: 1px;
+}
+
+.custom-tab-btn {
+    background-image: none;
+    background-color: transparent;
+    color: #8b95a5;
+    border: 1px solid transparent;
+    border-radius: 9px;
+    padding: 3px 10px;
+    min-height: 20px;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.2px;
+    transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.custom-tab-btn:hover {
+    color: #e2e8f0;
+    border-color: rgba(255, 255, 255, 0.10);
+    background-color: rgba(255, 255, 255, 0.055);
+}
+
+.custom-tab-active {
+    background-color: alpha(@primary_color, 0.16);
+    color: @primary_color;
+    border-color: alpha(@primary_color, 0.55);
+    box-shadow: 0 0 12px alpha(@secondary_color, 0.55), inset 0 0 12px alpha(@primary_color, 0.08);
+}
+
+.custom-tab-active:hover {
+    background-color: alpha(@primary_color, 0.22);
+    color: @primary_color;
+    border-color: @primary_color;
+}
+
+.custom-tab-desc {
+    color: #7c8a99;
+    font-size: 10px;
+    font-weight: 500;
+    margin: 0 4px;
+}
+
+.custom-risk-note {
+    color: #64748b;
+    font-size: 10px;
+    font-weight: 400;
+    letter-spacing: 0.1px;
+}
+
+.custom-collapse-btn {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.04);
+    color: #94a3b8;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 7px;
+    min-width: 22px;
+    min-height: 22px;
+    padding: 0;
+    font-size: 11px;
+}
+
+.custom-collapse-btn:hover {
+    color: #ffffff;
+    border-color: @primary_color;
+    background-color: rgba(255, 255, 255, 0.08);
+}
+
+.axiom-control-tile {
+    background-color: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 9px;
+    padding: 3px 8px 2px 8px;
+    transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.axiom-control-tile:hover {
+    border-color: alpha(@primary_color, 0.42);
+    background-color: rgba(255, 255, 255, 0.05);
+}
+
+.axiom-control-title {
+    color: #cbd5e1;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.1px;
+}
+
+.axiom-value-badge {
+    color: @primary_color;
+    background-color: alpha(@primary_color, 0.12);
+    border-radius: 5px;
+    padding: 1px 5px;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+.axiom-info-value {
+    color: #e2e8f0;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.axiom-slider-area {
+    min-height: 20px;
+}
+
+.custom-footer {
+    margin-top: 0;
+    padding: 1px 2px 0 2px;
+}
+
+.custom-footer .git-btn,
+.custom-footer .boost-btn-style {
+    padding: 4px 14px;
+    min-height: 24px;
+    font-size: 12px;
+    border-radius: 9px;
+}
+
+.custom-footer .boost-btn-style {
+    padding: 4px 18px;
+}
+
+.custom-footer dropdown > button {
+    padding: 3px 10px;
+    min-height: 24px;
+    font-size: 12px;
+    border-radius: 9px;
+}
+
+.preset-selector > button {
+    min-width: 132px;
+}
+
+/* ================= VERIFY DIALOG ================= */
+.verify-row {
+    background-color: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: 9px;
+    padding: 6px 9px;
+}
+
+.verify-name {
+    color: #e2e8f0;
+    font-size: 12px;
+    font-weight: 700;
+}
+
+.verify-detail {
+    color: #94a3b8;
+    font-size: 11px;
+}
+
+.verify-ok {
+    color: #2ed573;
+    font-weight: 800;
+}
+
+.verify-bad {
+    color: #ff5c7a;
+    font-weight: 800;
+}
+
+.verify-skip {
+    color: #f59e0b;
+    font-weight: 800;
+}
+
+/* ================= RECENT ERRORS ================= */
+.error-count-label {
+    color: #94a3b8;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.error-count-alert {
+    color: #f59e0b;
+}
+
+.error-summary-row {
+    padding: 1px 0;
+}
+
+.error-summary-icon {
+    color: #64748b;
+}
+
+.error-summary-icon-alert {
+    color: #f59e0b;
+}
+
+.error-summary-text {
+    color: #cbd5e1;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.error-summary-text.error-count-alert {
+    color: #f59e0b;
+}
+
+.error-view-btn {
+    padding: 3px 12px;
+    min-height: 22px;
+    font-size: 11px;
+    border-radius: 8px;
+}
+
+.error-row {
+    background-color: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 8px;
+    padding: 8px 10px;
+}
+
+.error-row-compact {
+    padding: 3px 0;
+}
+
+.error-source-badge {
+    color: @primary_color;
+    background-color: alpha(@primary_color, 0.12);
+    border-radius: 5px;
+    padding: 1px 6px;
+    font-size: 10px;
+    font-weight: 700;
+}
+
+.error-row-message {
+    color: #cbd5e1;
+    font-size: 12px;
+}
+
+.error-copy-btn {
+    padding: 2px 10px;
+    font-size: 11px;
+    border-radius: 8px;
+}
+
+.error-clear-btn:hover {
+    border-color: #ff3366;
+    color: #ff6b8a;
+}
+
+.errors-popup {
+    border: 1.5px solid @primary_color;
+    box-shadow: 0 18px 50px rgba(0, 0, 0, 0.65);
+}
+
+window.light-theme .axiom-control-tile {
+    background-color: rgba(15, 23, 42, 0.04);
+    border-color: rgba(15, 23, 42, 0.08);
+}
+
+window.light-theme .axiom-control-title {
+    color: #334155;
+}
+
+window.light-theme .axiom-info-value {
+    color: #0f172a;
+}
+
+window.light-theme .custom-tabs-bar {
+    background-color: rgba(15, 23, 42, 0.05);
+    border-color: rgba(15, 23, 42, 0.09);
+}
+
+window.light-theme .custom-tab-btn {
+    color: #475569;
+}
+
+window.light-theme .custom-tab-btn:hover {
+    color: #0f172a;
+    background-color: rgba(15, 23, 42, 0.06);
+}
+
+window.light-theme .custom-tab-desc {
+    color: #64748b;
+}
+
+window.light-theme .verify-row {
+    background-color: rgba(15, 23, 42, 0.04);
+    border-color: rgba(15, 23, 42, 0.08);
+}
+
+window.light-theme .verify-name {
+    color: #0f172a;
+}
+
+window.light-theme .verify-detail {
+    color: #475569;
+}
+
+window.light-theme .error-summary-text {
+    color: #334155;
+}
+
+window.light-theme .error-summary-icon {
+    color: #64748b;
+}
+
+window.light-theme .error-row-message {
+    color: #334155;
 }

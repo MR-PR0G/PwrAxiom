@@ -1,12 +1,13 @@
 use glib::clone;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, CenterBox, FlowBox, Label, Orientation, PolicyType, ProgressBar,
-    ScrolledWindow, SelectionMode, Window,
+    Align, Box as GtkBox, Button, FlowBox, Label, Orientation, PolicyType, ProgressBar,
+    ScrolledWindow, SelectionMode, Spinner, Window,
 };
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -17,6 +18,14 @@ use gatherer::platform::{
 };
 
 use crate::ui::settings;
+
+/// Tracks whether the main window is active and visible so background polling
+/// and UI redraws can be throttled while the window is hidden or minimized.
+static GUI_ACTIVE: AtomicBool = AtomicBool::new(true);
+
+pub fn set_gui_active(active: bool) {
+    GUI_ACTIVE.store(active, Ordering::Relaxed);
+}
 
 #[derive(Debug, Default, Clone)]
 pub struct SystemSnapshot {
@@ -32,6 +41,8 @@ pub struct SystemSnapshot {
     pub mem_total_gb: f64,
     pub gpus: Vec<GpuSnapshot>,
     pub system_total_power_w: f64,
+    pub system_power_estimated: bool,
+    pub system_power_source: String,
     pub system_avg_temp_c: f64,
     pub battery: crate::backend::BatteryInfo,
 }
@@ -64,6 +75,12 @@ struct HardwareSupplement {
     last_time: Instant,
 }
 
+struct PowerPoll {
+    cpu_w: f64,
+    sys_w: f64,
+    source: &'static str,
+}
+
 impl HardwareSupplement {
     fn new() -> Self {
         let mut cpu_rapl = None;
@@ -71,27 +88,22 @@ impl HardwareSupplement {
         let mut hwmon_cpu = None;
         let mut bat_path = None;
 
-        if let Ok(entries) = std::fs::read_dir("/sys/class/powercap") {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if let Ok(name) = std::fs::read_to_string(p.join("name")) {
-                    let name_lower = name.trim().to_lowercase();
-                    let energy_path = p.join("energy_uj");
-                    if !energy_path.exists() {
-                        continue;
-                    }
-                    let max_range = std::fs::read_to_string(p.join("max_energy_range_uj"))
-                        .ok()
-                        .and_then(|s| s.trim().parse::<u64>().ok());
+        for (p, name) in crate::backend::hardware::powercap_entries() {
+            let name_lower = name.to_lowercase();
+            let energy_path = p.join("energy_uj");
+            if !energy_path.exists() {
+                continue;
+            }
+            let max_range = std::fs::read_to_string(p.join("max_energy_range_uj"))
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok());
 
-                    if name_lower.starts_with("package") && cpu_rapl.is_none() {
-                        cpu_rapl = Some((energy_path, max_range));
-                    } else if (name_lower.contains("psys") || name_lower.contains("platform"))
-                        && sys_rapl.is_none()
-                    {
-                        sys_rapl = Some((energy_path, max_range));
-                    }
-                }
+            if name_lower.starts_with("package") && cpu_rapl.is_none() {
+                cpu_rapl = Some((energy_path, max_range));
+            } else if (name_lower.contains("psys") || name_lower.contains("platform"))
+                && sys_rapl.is_none()
+            {
+                sys_rapl = Some((energy_path, max_range));
             }
         }
 
@@ -174,7 +186,7 @@ impl HardwareSupplement {
         0.0
     }
 
-    fn poll_power(&mut self) -> (f64, f64) {
+    fn poll_power(&mut self) -> PowerPoll {
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_time).as_secs_f64();
 
@@ -182,6 +194,7 @@ impl HardwareSupplement {
             Self::read_energy_delta(&self.cpu_rapl, &mut self.last_cpu_energy, elapsed);
         let mut sys_pwr =
             Self::read_energy_delta(&self.sys_rapl, &mut self.last_sys_energy, elapsed);
+        let mut source: &'static str = if sys_pwr > 0.1 { "PSYS" } else { "" };
 
         self.last_time = now;
 
@@ -198,24 +211,44 @@ impl HardwareSupplement {
             }
         }
 
+        // Battery power is only a valid proxy for system draw while discharging.
+        // On AC, power_now/current_now report charging power (not system power),
+        // so never use it there.
         if sys_pwr == 0.0 {
             if let Some(p) = &self.bat_path {
-                if let Ok(val) = std::fs::read_to_string(p.join("power_now")) {
-                    if let Ok(uw) = val.trim().parse::<f64>() {
-                        sys_pwr = uw / 1_000_000.0;
-                    }
-                } else if let (Ok(i), Ok(v)) = (
-                    std::fs::read_to_string(p.join("current_now")),
-                    std::fs::read_to_string(p.join("voltage_now")),
-                ) {
-                    if let (Ok(ua), Ok(uv)) = (i.trim().parse::<f64>(), v.trim().parse::<f64>()) {
-                        sys_pwr = (ua * uv) / 1_000_000_000_000.0;
+                let discharging = std::fs::read_to_string(p.join("status"))
+                    .map(|s| s.trim().eq_ignore_ascii_case("discharging"))
+                    .unwrap_or(false);
+                if discharging {
+                    if let Ok(val) = std::fs::read_to_string(p.join("power_now")) {
+                        if let Ok(uw) = val.trim().parse::<f64>() {
+                            let w = (uw / 1_000_000.0).abs();
+                            if w > 0.1 && w < 500.0 {
+                                sys_pwr = w;
+                                source = "Battery";
+                            }
+                        }
+                    } else if let (Ok(i), Ok(v)) = (
+                        std::fs::read_to_string(p.join("current_now")),
+                        std::fs::read_to_string(p.join("voltage_now")),
+                    ) {
+                        if let (Ok(ua), Ok(uv)) = (i.trim().parse::<f64>(), v.trim().parse::<f64>()) {
+                            let w = ((ua * uv) / 1_000_000_000_000.0).abs();
+                            if w > 0.1 && w < 500.0 {
+                                sys_pwr = w;
+                                source = "Battery";
+                            }
+                        }
                     }
                 }
             }
         }
 
-        (cpu_pwr, sys_pwr)
+        PowerPoll {
+            cpu_w: cpu_pwr,
+            sys_w: sys_pwr,
+            source,
+        }
     }
 
     fn read_core_freqs(&self, cores: usize) -> Vec<f64> {
@@ -351,9 +384,13 @@ pub fn init_and_start_hardware_polling() -> mpsc::Receiver<SystemSnapshot> {
         }));
 
         let mut proc_stat = ProcStatTracker::new();
+        let mut proc_refresh_tick: u32 = 0;
         loop {
             let pool_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                processes.refresh_cache();
+                if proc_refresh_tick.is_multiple_of(8) {
+                    processes.refresh_cache();
+                }
+                proc_refresh_tick = proc_refresh_tick.wrapping_add(1);
                 cpu.refresh_dynamic_info_cache(&processes);
 
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -393,7 +430,8 @@ pub fn init_and_start_hardware_polling() -> mpsc::Receiver<SystemSnapshot> {
                 snap.cpu_name = c_stat.name().to_string();
                 snap.cpu_temp = c_dyn.temperature().map(|t| t as f64);
 
-                let (cpu_pwr, sys_pwr_sensor) = hw_sup.poll_power();
+                let power_poll = hw_sup.poll_power();
+                let cpu_pwr = power_poll.cpu_w;
                 snap.cpu_power_w = cpu_pwr;
 
                 let num_cores = std::fs::read_to_string("/sys/devices/system/cpu/possible")
@@ -469,11 +507,20 @@ pub fn init_and_start_hardware_polling() -> mpsc::Receiver<SystemSnapshot> {
                     }
                 }
 
-                snap.system_total_power_w = if sys_pwr_sensor > 0.1 {
-                    sys_pwr_sensor
+                let (total_power, power_source, power_estimated) = if power_poll.sys_w > 0.1 {
+                    (power_poll.sys_w, power_poll.source.to_string(), false)
+                } else if cpu_pwr > 0.1 {
+                    let source = if gpu_pwr_sum > 0.1 { "CPU+GPU" } else { "CPU" };
+                    (cpu_pwr + gpu_pwr_sum, source.to_string(), false)
                 } else {
-                    cpu_pwr + gpu_pwr_sum
+                    // No readable RAPL/PSYS/battery-discharge sensor: provide a
+                    // clearly-labelled estimate from CPU load so the chart stays useful.
+                    let est = 6.0 + (snap.cpu_usage / 100.0) * 35.0 + gpu_pwr_sum;
+                    (est, "Est. CPU load".to_string(), true)
                 };
+                snap.system_total_power_w = total_power;
+                snap.system_power_estimated = power_estimated;
+                snap.system_power_source = power_source;
 
                 snap.system_avg_temp_c = if temp_count > 0.0 {
                     temp_sum / temp_count
@@ -499,7 +546,12 @@ pub fn init_and_start_hardware_polling() -> mpsc::Receiver<SystemSnapshot> {
                 }
             }
 
-            thread::sleep(Duration::from_millis(500));
+            let sleep_ms = if GUI_ACTIVE.load(Ordering::Relaxed) {
+                500
+            } else {
+                1500
+            };
+            thread::sleep(Duration::from_millis(sleep_ms));
         }
     });
 
@@ -545,8 +597,10 @@ struct DashboardWidgets {
     flow_box: FlowBox,
 
     has_first_snapshot: Cell<bool>,
-    main_box: CenterBox,
+    splash_started: Instant,
+    main_box: GtkBox,
     loading_box: GtkBox,
+    splash_spinner: Spinner,
     last_cpu_brand: RefCell<String>,
 }
 
@@ -853,6 +907,13 @@ fn open_generic_info_dialog(parent_win: Option<&Window>, title: &str, text: &str
     dialog.present();
 }
 
+pub(crate) fn open_settings_dialog_for(root_w: Option<&Window>) {
+    let open_dialog_hook: settings::DialogFn = std::boxed::Box::new(move |parent, title, text| {
+        open_generic_info_dialog(parent, title, text);
+    });
+    settings::open_settings_dialog(root_w, open_dialog_hook);
+}
+
 fn build_cpu_panel() -> (GtkBox, Label, Label, Label, Label, FlowBox) {
     let left_section = GtkBox::new(Orientation::Vertical, 4);
     left_section.set_hexpand(true);
@@ -867,6 +928,8 @@ fn build_cpu_panel() -> (GtkBox, Label, Label, Label, Label, FlowBox) {
     let flow_box = FlowBox::new();
     flow_box.set_valign(Align::Start);
     flow_box.set_max_children_per_line(3);
+    flow_box.set_homogeneous(true);
+    flow_box.set_hexpand(true);
     flow_box.set_selection_mode(SelectionMode::None);
     flow_box.set_row_spacing(5);
     flow_box.set_column_spacing(5);
@@ -877,6 +940,7 @@ fn build_cpu_panel() -> (GtkBox, Label, Label, Label, Label, FlowBox) {
         .min_content_height(68)
         .max_content_height(238)
         .propagate_natural_height(true)
+        .hexpand(true)
         .vexpand(false)
         .css_classes(["hidden-scroll"])
         .child(&flow_box)
@@ -953,6 +1017,7 @@ fn build_cpu_panel() -> (GtkBox, Label, Label, Label, Label, FlowBox) {
 fn build_mid_panel() -> (
     GtkBox,
     GtkBox,
+    gtk4::DrawingArea,
     Label,
     Label,
     Label,
@@ -964,10 +1029,20 @@ fn build_mid_panel() -> (
     let mid_section = GtkBox::new(Orientation::Vertical, 10);
     mid_section.set_hexpand(true);
     mid_section.set_valign(Align::Center);
-    mid_section.set_halign(Align::Center);
+    mid_section.set_halign(Align::Fill);
+
+    let telemetry_shell = gtk4::Overlay::new();
+    telemetry_shell.add_css_class("power-battery-card");
+    telemetry_shell.set_hexpand(true);
+    telemetry_shell.set_overflow(gtk4::Overflow::Hidden);
+
+    let sparkline = gtk4::DrawingArea::new();
+    sparkline.set_hexpand(true);
+    sparkline.set_vexpand(true);
+    sparkline.set_can_target(false);
+    telemetry_shell.set_child(Some(&sparkline));
 
     let telemetry_card = GtkBox::new(Orientation::Vertical, 8);
-    telemetry_card.add_css_class("power-battery-card");
 
     let top_row = GtkBox::new(Orientation::Horizontal, 18);
     top_row.set_halign(Align::Center);
@@ -1026,9 +1101,12 @@ fn build_mid_panel() -> (
 
     telemetry_card.append(&top_row);
     telemetry_card.append(&battery_lbl);
+    telemetry_shell.add_overlay(&telemetry_card);
+    telemetry_shell.set_measure_overlay(&telemetry_card, true);
 
     let mem_box = GtkBox::new(Orientation::Vertical, 5);
-    mem_box.set_halign(Align::Center);
+    mem_box.set_halign(Align::Fill);
+    mem_box.set_hexpand(true);
     let mem_title = Label::builder()
         .label("MEMORY")
         .css_classes(["dash-title"])
@@ -1046,6 +1124,7 @@ fn build_mid_panel() -> (
 
     let boost_btn = Button::with_label("Boost");
     boost_btn.add_css_class("boost-btn-style");
+    boost_btn.set_halign(Align::Center);
     boost_btn.set_margin_top(4);
 
     boost_btn.connect_clicked(|btn| {
@@ -1059,12 +1138,13 @@ fn build_mid_panel() -> (
     mem_box.append(&mem_lbl);
     mem_box.append(&boost_btn);
 
-    mid_section.append(&telemetry_card);
+    mid_section.append(&telemetry_shell);
     mid_section.append(&mem_box);
 
     (
         mid_section,
         top_row,
+        sparkline,
         system_pwr_lbl,
         avg_pwr_lbl,
         system_temp_lbl,
@@ -1078,6 +1158,7 @@ fn build_mid_panel() -> (
 fn create_gpu_card(gpu: &GpuSnapshot) -> GpuViews {
     let card_box = GtkBox::new(Orientation::Vertical, 0);
     card_box.add_css_class("gpu-card");
+    card_box.set_hexpand(true);
     let name_lbl = Label::builder()
         .label(&gpu.name)
         .css_classes(["gpu-name"])
@@ -1187,8 +1268,19 @@ fn update_ui_animated(w: &DashboardWidgets, snap: &SystemSnapshot, vs: &VisualSt
     }
     if !w.has_first_snapshot.get() {
         w.has_first_snapshot.set(true);
+        w.splash_spinner.stop();
         w.loading_box.set_visible(false);
-        w.main_box.set_opacity(1.0);
+        let main_box = w.main_box.clone();
+        let mut step = 0u32;
+        glib::timeout_add_local(Duration::from_millis(30), move || {
+            step += 1;
+            main_box.set_opacity((step as f64 / 8.0).min(1.0));
+            if step >= 8 {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
     }
     if *w.last_cpu_brand.borrow() != snap.cpu_name {
         w.cpu_brand_lbl.set_label(&snap.cpu_name);
@@ -1212,10 +1304,19 @@ fn update_ui_animated(w: &DashboardWidgets, snap: &SystemSnapshot, vs: &VisualSt
     }
 
     if snap.system_total_power_w > 0.1 {
-        w.system_pwr_lbl
-            .set_label(&format!("{:.1} W", snap.system_total_power_w));
+        let label = if snap.system_power_estimated {
+            format!("≈ {:.1} W", snap.system_total_power_w)
+        } else {
+            format!("{:.1} W", snap.system_total_power_w)
+        };
+        w.system_pwr_lbl.set_label(&label);
+        w.system_pwr_lbl.set_tooltip_text(Some(&format!(
+            "Power source: {}",
+            snap.system_power_source
+        )));
     } else {
         w.system_pwr_lbl.set_label("N/A");
+        w.system_pwr_lbl.set_tooltip_text(None);
     }
 
     if snap.system_avg_temp_c > 0.1 {
@@ -1386,19 +1487,31 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
     container.set_hexpand(true);
     container.set_vexpand(false);
 
-    let main_box = CenterBox::new();
+    let main_box = GtkBox::new(Orientation::Horizontal, 12);
     main_box.add_css_class("glass-monitor");
     main_box.set_hexpand(true);
     main_box.set_vexpand(false);
     main_box.set_opacity(0.0);
 
-    let loading_box = GtkBox::new(Orientation::Vertical, 6);
+    let loading_box = GtkBox::new(Orientation::Vertical, 10);
+    loading_box.add_css_class("splash-box");
     loading_box.set_halign(Align::Center);
     loading_box.set_valign(Align::Center);
+    let splash_spinner = Spinner::new();
+    splash_spinner.set_size_request(36, 36);
+    splash_spinner.start();
+    loading_box.append(&splash_spinner);
+    loading_box.append(
+        &Label::builder()
+            .label("POWER AXIOM")
+            .css_classes(["splash-title"])
+            .halign(Align::Center)
+            .build(),
+    );
     loading_box.append(
         &Label::builder()
             .label("Initializing hardware sensors...")
-            .css_classes(["dash-title"])
+            .css_classes(["splash-sub"])
             .halign(Align::Center)
             .build(),
     );
@@ -1413,6 +1526,7 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
     let (
         mid_sec,
         telemetry_top_row,
+        sparkline,
         system_pwr_lbl,
         avg_pwr_lbl,
         system_temp_lbl,
@@ -1423,6 +1537,8 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
     ) = build_mid_panel();
     let right_sec = GtkBox::new(Orientation::Horizontal, 15);
     right_sec.add_css_class("gpu-container");
+    right_sec.set_hexpand(true);
+    right_sec.set_homogeneous(true);
 
     let gpu_scroll = ScrolledWindow::builder()
         .hscrollbar_policy(PolicyType::External)
@@ -1430,16 +1546,14 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
         .propagate_natural_width(true)
         .propagate_natural_height(true)
         .max_content_width(420)
+        .hexpand(true)
         .css_classes(["hidden-scroll"])
         .child(&right_sec)
         .build();
-    gpu_scroll.set_margin_start(10);
 
-    left_sec.set_margin_end(10);
-
-    main_box.set_start_widget(Some(&left_sec));
-    main_box.set_center_widget(Some(&mid_sec));
-    main_box.set_end_widget(Some(&gpu_scroll));
+    main_box.append(&left_sec);
+    main_box.append(&mid_sec);
+    main_box.append(&gpu_scroll);
 
     let widgets = Rc::new(DashboardWidgets {
         cpu_brand_lbl,
@@ -1459,8 +1573,10 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
         gpu_container: right_sec,
         flow_box,
         has_first_snapshot: Cell::new(false),
+        splash_started: Instant::now(),
         main_box: main_box.clone(),
         loading_box,
+        splash_spinner,
         last_cpu_brand: RefCell::new(String::new()),
     });
 
@@ -1473,18 +1589,93 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
 
     let pwr_history: Rc<RefCell<std::collections::VecDeque<f64>>> =
         Rc::new(RefCell::new(std::collections::VecDeque::with_capacity(60)));
+
+    // Subtle background power sparkline behind the SYS POWER / SYS TEMP card.
+    sparkline.set_draw_func(clone!(@strong pwr_history => move |_, cr, width, height| {
+        let hist = pwr_history.borrow();
+        if hist.is_empty() || width <= 4 || height <= 4 {
+            return;
+        }
+        let w = width as f64;
+        let h = height as f64;
+        let max_sample = hist.iter().copied().fold(0.0_f64, f64::max);
+        let max_v = (max_sample * 1.2).max(10.0);
+        let n = hist.len();
+        let step_x = if n > 1 { w / (n - 1) as f64 } else { 0.0 };
+        let y_for = |val: f64| -> f64 {
+            let norm = 0.08 + 0.92 * (val / max_v).clamp(0.0, 1.0);
+            h - 4.0 - norm * (h - 14.0)
+        };
+
+        let (r, g, b) = crate::config::parse_hex_rgb(&crate::config::load_theme());
+        let rf = r as f64 / 255.0;
+        let gf = g as f64 / 255.0;
+        let bf = b as f64 / 255.0;
+
+        // Soft fill under curve (a single sample is drawn as a flat line).
+        cr.move_to(0.0, h);
+        if n == 1 {
+            let y = y_for(hist[0]);
+            cr.line_to(0.0, y);
+            cr.line_to(w, y);
+        } else {
+            for (i, &val) in hist.iter().enumerate() {
+                cr.line_to(i as f64 * step_x, y_for(val));
+            }
+        }
+        cr.line_to(w, h);
+        cr.close_path();
+        cr.set_source_rgba(rf, gf, bf, 0.14);
+        let _ = cr.fill();
+
+        // Crisp translucent line
+        if n == 1 {
+            let y = y_for(hist[0]);
+            cr.move_to(0.0, y);
+            cr.line_to(w, y);
+        } else {
+            for (i, &val) in hist.iter().enumerate() {
+                let x = i as f64 * step_x;
+                let y = y_for(val);
+                if i == 0 {
+                    cr.move_to(x, y);
+                } else {
+                    cr.line_to(x, y);
+                }
+            }
+        }
+        cr.set_source_rgba(rf, gf, bf, 0.45);
+        cr.set_line_width(2.0);
+        let _ = cr.stroke();
+
+        // Highlight the latest sample.
+        let last_val = *hist.back().unwrap_or(&0.0);
+        let last_x = if n > 1 { (n - 1) as f64 * step_x } else { w };
+        cr.arc(last_x.min(w - 3.0), y_for(last_val), 3.0, 0.0, std::f64::consts::TAU);
+        cr.set_source_rgba(rf, gf, bf, 0.9);
+        let _ = cr.fill();
+    }));
+
     glib::timeout_add_local(
         Duration::from_millis(100),
-        clone!(@strong target_snapshot, @strong pwr_history, @weak widgets => @default-return glib::ControlFlow::Continue, move || {
+        clone!(@strong target_snapshot, @strong pwr_history, @weak sparkline, @weak widgets => @default-return glib::ControlFlow::Continue, move || {
             while let Ok(snap) = receiver.try_recv() {
-                if snap.system_total_power_w > 0.1 {
+                if !snap.cpu_name.is_empty() {
+                    let estimated = snap.system_power_estimated;
                     let mut h = pwr_history.borrow_mut();
                     if h.len() >= 60 {
                         h.pop_front();
                     }
-                    h.push_back(snap.system_total_power_w);
+                    h.push_back(snap.system_total_power_w.max(0.0));
                     let avg = h.iter().sum::<f64>() / h.len() as f64;
-                    widgets.avg_pwr_lbl.set_label(&format!("avg {:.1} W", avg));
+                    drop(h);
+                    let avg_text = if estimated {
+                        format!("avg ≈ {:.1} W", avg)
+                    } else {
+                        format!("avg {:.1} W", avg)
+                    };
+                    widgets.avg_pwr_lbl.set_label(&avg_text);
+                    sparkline.queue_draw();
                 }
                 *target_snapshot.borrow_mut() = snap;
             }
@@ -1493,9 +1684,37 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
     );
 
     // Efficient 5 Hz smoothing tick (avoids 30 FPS idle redraws in a power management app).
+    // While the window is inactive or hidden the tick backs off to 1 Hz / 0.5 Hz.
+    let smoothing_tick = Rc::new(Cell::new(0u32));
     glib::timeout_add_local(
         Duration::from_millis(200),
-        clone!(@strong widgets, @strong target_snapshot, @strong visual_state => @default-return glib::ControlFlow::Continue, move || {
+        clone!(@strong widgets, @strong target_snapshot, @strong visual_state, @strong smoothing_tick => @default-return glib::ControlFlow::Continue, move || {
+            let tick = smoothing_tick.get().wrapping_add(1);
+            smoothing_tick.set(tick);
+
+            let root_window = widgets.telemetry_top_row.root().and_then(|r| r.downcast::<Window>().ok());
+            let (window_visible, window_active) = match root_window.as_ref() {
+                Some(win) => (win.is_visible(), win.is_active()),
+                None => (true, true),
+            };
+            let active = window_visible && window_active;
+            GUI_ACTIVE.store(active, Ordering::Relaxed);
+            let should_update = if !window_visible {
+                tick.is_multiple_of(10)
+            } else if !window_active {
+                tick.is_multiple_of(5)
+            } else {
+                true
+            };
+            if widgets.has_first_snapshot.get() && !should_update {
+                return glib::ControlFlow::Continue;
+            }
+            if !widgets.has_first_snapshot.get()
+                && widgets.splash_started.elapsed() < Duration::from_millis(600)
+            {
+                return glib::ControlFlow::Continue;
+            }
+
             let target = target_snapshot.borrow();
             let mut vs = visual_state.borrow_mut();
 
@@ -1571,11 +1790,7 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
 
     settings_btn.connect_clicked(|btn| {
         let root_w = btn.root().and_then(|r| r.downcast::<Window>().ok());
-        let open_dialog_hook: settings::DialogFn =
-            std::boxed::Box::new(move |parent: Option<&Window>, title: &str, text: &str| {
-                open_generic_info_dialog(parent, title, text);
-            });
-        settings::open_settings_dialog(root_w.as_ref(), open_dialog_hook);
+        open_settings_dialog_for(root_w.as_ref());
     });
 
     header_bar.append(&header_title);

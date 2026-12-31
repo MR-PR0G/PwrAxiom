@@ -1,0 +1,11 @@
+#!/bin/sh
+# Reapply the saved Power Axiom profile after suspend/hibernate resume.
+# Installed for systemd-sleep and elogind system-sleep.
+case "$1" in
+    post)
+        if [ -x /usr/local/bin/pwraxiom ]; then
+            /usr/local/bin/pwraxiom --reapply >>/var/log/pwraxiom-reapply.log 2>&1 || true
+        fi
+        ;;
+esac
+exit 0

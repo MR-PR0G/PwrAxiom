@@ -1,12 +1,14 @@
 # ⚡ Power Axiom
 
-![Version](https://img.shields.io/badge/Version-0.4.0-ffaa00.svg)
+**Stop juggling five different terminal tools just to control your Linux laptop or workstation.**
+
+**Power Axiom** unifies CPU frequency & core parking, Intel/AMD power limits, NVIDIA wattage caps, GPU telemetry, battery thresholds, memory reclaim, and automatic per-app performance switching into one sleek, fast, **Rust + GTK4** control center.
+
+![Version](https://img.shields.io/badge/Version-0.5.0-ffaa00.svg)
 ![Platform](https://img.shields.io/badge/Platform-Linux-lightgrey.svg)
 ![GTK](https://img.shields.io/badge/GUI-GTK4-green.svg)
 ![Rust](https://img.shields.io/badge/Language-Rust-orange.svg)
 ![License](https://img.shields.io/badge/License-GPL--3.0-blue.svg)
-
-**Power Axiom** is a modern, cross-distribution Linux power management and real-time hardware monitoring utility built with **Rust** and **GTK4**. It delivers daemon-aware, kernel-level control over your CPU, GPU, memory, PCIe, storage, battery, audio, USB, and wireless power states — wrapped in a minimal, responsive dark/light glass interface with instant native CSS hover and zero bloat.
 
 <p align="center">
   <img src="Demos/dashboard.png" alt="Power Axiom Dashboard" width="90%" style="border-radius: 14px;">
@@ -14,28 +16,59 @@
 
 ---
 
-## ✨ What Makes Power Axiom Stand Out
+## 🔥 Why Power Axiom?
 
-- **🧠 Smart Hardware-Aware Profiles:** Five tailored profiles (`Ultra Save`, `Save`, `Balanced`, `Performance`, `Custom Setup`) that detect your exact scaling driver (`intel_pstate`, `amd-pstate-epp`, `acpi-cpufreq`), GPU vendor, RAPL PL1 bounds, NVIDIA power limits, EPP policies, and active daemons (`power-profiles-daemon`).
-- **💾 Saved Custom Presets / Scenes:** Build, name, save, load, and delete unlimited custom hardware configurations (`~/.config/pwraxiom/presets.json`) right from the Custom Setup bar — ideal for *Gaming*, *Coding*, *Travel*, or *Silent* workflows.
-- **📊 Real-Time Analog Telemetry:** Direct `/proc/stat` per-core utilization (no EMA readout lag), analog thermal color gradients (`white → amber → red`), dedicated `SYS POWER` / 60s rolling average wattage / `SYS TEMP` / fan RPM / battery health card, and clean `0%–100%` GPU bars.
-- **🧹 Two-Stage Memory Boost:** Non-destructive **Safe Clean** (page/slab cache reclaim without closing apps) plus optional **Deep Clean (Stage 2)** (safe swap flush only when sufficient RAM headroom exists), with live freed percentage badge.
-- **🔄 Baseline Snapshot & Verification:** Automatically records your initial sysfs state (`~/.config/pwraxiom/baseline.json`) before the first tweak, stores your previous state before each change, verifies active parameters after applying (`governor`, `epp`, `aspm`), and lets you restore your baseline anytime.
-- **🪶 Ultra-Lightweight `--daemon` Mode:** Optional headless `systemd --user` service (`pwraxiom-daemon.service`) that monitors **AC ↔ Battery** transitions and **runaway CPU processes** (with desktop notifications via `notify-send`) with **zero GTK overhead**.
-- **🛡️ Allowlisted Polkit Security:** Ships `/usr/local/bin/pwraxiom-helper` and `/usr/share/polkit-1/actions/com.pwraxiom.policy` with strict argument validation (no arbitrary shell execution), plus a seamless one-time `sudo` fallback on tiling compositors without a GUI Polkit agent.
-- **🎨 Minimal, Responsive UI:** Dark & Light themes, scrollable accent palette (amber default), adaptive `SYS POWER` / `SYS TEMP` layout (side-by-side when compact, stacked when spacious), collapsible 2-column Custom Setup with floating overlay actions, and smooth first-frame loading.
+Instead of manually combining `cpupower`, `powerprofilesctl`, `nvidia-smi`, `powertop`, `iw`, and fragile shell scripts, Power Axiom gives you **one cohesive, hardware-aware interface + headless CLI/daemon**:
+
+- **🧠 Smart Hardware-Aware Profiles:** Detects your exact scaling driver (`intel_pstate`, `amd-pstate-epp`, `acpi-cpufreq`), GPU vendor, RAPL PL1 bounds, NVIDIA limits, EPP policies, and active daemons (`power-profiles-daemon`).
+- **⚡ Never Freezes, Live Step-by-Step Progress:** Privileged commands run asynchronously outside the UI lock with strict timeouts (`pkexec` / `sudo`) and stream live progress (`3/12 • CPU governor → powersave`).
+- **💾 Saved Custom Presets / Scenes:** Ships with 3 built-in presets (*Silent Coding*, *Gaming*, *Long Travel*). Save, load, modify (auto-resets to Custom when edited), and delete unlimited scenes in `~/.config/pwraxiom/presets.json`.
+- **🤖 Smart Automation (AC/Battery & Per-App Boost):** Automatically switch profiles on AC vs Battery, drop to `power-saver` below your chosen battery threshold (`10%–80%`), and boost to `performance` while specific apps/games run (`steam`, `blender`, `obs`, etc.).
+- **📊 Real-Time Analog Telemetry + Meaningful Power Chart:** Exact `/proc/stat` per-core usage (zero EMA readout lag), smooth white → amber → red thermal gradients, horizontal GPU scrolling for multi-GPU rigs, and a dynamic 60-sample power chart using PSYS, RAPL package energy, or battery discharge while unplugged (charging power is never mistaken for system draw; when no sensor is readable the chart shows a clearly labelled CPU-load estimate). The top dashboard uses a responsive three-section layout that expands cards to fill the available width and adapts cleanly to one, two, or more GPUs without dead middle gaps. The installer adds a generic Intel/AMD powercap udev rule so RAPL `energy_uj` is readable for real CPU power readings.
+- **🧹 Two-Stage Memory Boost:** Non-destructive **Safe Clean** (page/slab cache reclaim without closing apps) + optional **Deep Clean (Stage 2)** with live freed `%` badge.
+- **🛡️ Allowlisted Polkit Helper, Verification & Baseline Restore:** Ships `/usr/local/bin/pwraxiom-helper` + Polkit policy with strict validation, automatic baseline snapshot before your first tweak, one-click restore in Settings, and real post-apply readback verification (`pwraxiom --verify`) for governors, EPP, frequency caps, turbo, online cores, MSR undervolt offsets, HWP dynamic boost, Intel energy efficiency, Intel iGPU min/max frequency, NVIDIA runtime PM and power limits (including detailed `nvidia-smi -q` fallback), AMD DPM, RAPL PL1/PL2, ASPM, SATA ALPM, audio, USB, Wi-Fi, writeback, swappiness, NMI watchdog, battery limit, EPB, and I/O scheduler. Firmware/kernel ASPM write rejections (EIO/EINVAL/EACCES) are classified as unsupported, skipped and cached instead of surfacing as errors; SATA ALPM verification accepts a policy when any AHCI host applies it and reports `N/M hosts`. Disabled controls show the reason in their value badge (e.g. `BIOS locked`, `Firmware N/A`) plus a detailed tooltip. The installer persists `msr` in `/etc/modules-load.d` and `options msr allow_writes=on` in `/etc/modprobe.d`, and enables it at runtime, so genuine MSR 0x150 undervolting and BIOS/Plundervolt lock detection work reliably.
+- **🔄 Suspend/Resume & Boot Reapply:** The installer adds a systemd/elogind `system-sleep` hook plus a boot `pwraxiom-reapply.service` (and OpenRC `local.d` fallback) that run `pwraxiom --reapply` using a system-wide copy of the last applied profile/custom settings. The boot unit reloads `msr` and re-enables `allow_writes=on` before reapplying undervolt offsets.
+- **🩺 Health Guardian + Thermal Guardian & Battery Care:** Optional D-Bus desktop notifications (toggle + configurable CPU/RAM/GPU/temperature thresholds in **Settings → Notifications**) when an app hogs resources or CPU/GPU temperature stays too high (with hysteresis); process alerts report single-core % and total CPU % clearly and include **Kill Process**, **Ignore**, and **Mute 1h** actions. Per-app boost restores the previous profile when the app exits. Battery charge-limit support covers both standard `charge_control_end_threshold` and Lenovo IdeaPad `conservation_mode` laptops.
+- **🧯 Recent Errors:** Settings → **Recent Errors** is a compact single row (alert icon + one-line summary/count + **View** button); click it or **View** to open a smooth fade-in popup with per-entry **Copy**, **Copy All**, **Clear All**, and selectable messages.
+- **🔔 System Tray + Quick Controls:** StatusNotifierItem tray icon with DBusMenu: show/hide window, quick profile selection, Settings, and Quit.
+- **✨ Light Splash & Low-Power Idle:** Brief animated splash screen on launch, and background polling/redraws back off automatically while the window is inactive, hidden, or minimized.
+- **💻 Full Headless CLI & `--daemon` Mode:** Control Power Axiom from Wayland/Niri/Hyprland keybinds or scripts with zero GTK overhead.
+
+---
+
+## 💻 CLI & Automation
+
+```bash
+pwraxiom                         # Launch GTK4 GUI
+pwraxiom --status                # Live CPU driver, governor, EPP, HWP/efficiency, power limits, ASPM/MSR & battery
+pwraxiom --profile performance   # Apply profile headlessly (ultrasave | save | balanced | performance | custom)
+pwraxiom --verify                # Read back and verify the saved profile settings
+pwraxiom --reapply               # Reapply saved profile (used by boot/suspend hooks)
+pwraxiom --msr-probe             # Probe Intel MSR 0x150 undervolting (root; detects BIOS lock)
+pwraxiom --msr-undervolt -50     # Apply Intel MSR undervolt (-70..0 mV, step 5 mV; root)
+pwraxiom --daemon                # Ultra-lightweight background monitor (no GTK4)
+pwraxiom --help                  # Show usage
+```
+
+Enable the optional `systemd --user` background daemon:
+
+```bash
+systemctl --user enable --now pwraxiom-daemon.service
+```
+
+Configure **Battery Threshold** and **Per-App Boost** rules inside **Settings → Automation**.
 
 ---
 
 ## 🚀 Power Profiles
 
-| Profile | Highlights |
+| Profile | What It Does |
 | :--- | :--- |
-| ⚡ **Performance** | `performance` governor, Turbo/Boost enabled, high GPU target, `performance` ASPM, `max_performance` SATA ALPM, audio save off, `500 cs` writeback. |
+| ⚡ **Performance** | `performance` governor, Turbo/Boost on, high GPU target, `performance` ASPM, `max_performance` SATA ALPM, audio save off, `500 cs` writeback. |
 | ⚖️ **Balanced** | Dynamic P-State `powersave` + `balance_performance` EPP (or `schedutil` fallback), 100% frequency cap, balanced GPU/ASPM/SATA defaults. |
-| 🔋 **Save** | 75% CPU frequency cap, `balance_power` EPP, low-power GPU target, `min_power` SATA, USB autosuspend (excluding HID), audio & Wi-Fi save (`3000 cs`). |
+| 🔋 **Save** | 75% CPU frequency cap, `balance_power` EPP, low-power GPU target, `min_power` SATA, USB autosuspend (no HID), audio & Wi-Fi save (`3000 cs`). |
 | 🌙 **Ultra Save** | Aggressive laptop battery mode: **safely offlines half of CPU cores** (on 4+ thread CPUs, never touching `cpu0`), 45% CPU frequency cap, Turbo/Boost **off**, `power` EPP, `powersupersave` ASPM, Intel iGPU capped (~45%) / AMD DPM `low`, USB/Audio/Wi-Fi save, `6000 cs` writeback, NMI watchdog off. |
-| 🛠️ **Custom Setup** | Collapsible 2-column control panel with Governor, EPP, Max/Min Freq Floor, Turbo, Cores Enabled, Undervolt (safe-bounded), CPU RAPL PL1 (W), Intel EPB (0–15), GPU Target, NVIDIA Power Limit (W), Battery Charge Limit, PCIe ASPM, SATA ALPM, Disk I/O Scheduler, USB/Audio/Wi-Fi Save, Writeback, VM Swappiness, NMI Watchdog, and **Saved Presets**. |
+| 🛠️ **Custom Setup** | Always-open, responsive 3-tab panel (**CPU & Power**, **GPU & Battery**, **Storage & Kernel**) that fills the available window width/height without inner scrolling. Full-width segmented tabs with smooth transitions, muted safety note in the header, and precise tooltips. Every choice/slider is oriented left = lowest power/save, middle = balanced/default, right = highest performance. CPU & Power has 12 tiles including **HWP Dynamic Boost** and **Intel Energy Efficiency** (`intel_pstate/hwp_dynamic_boost` and `intel_pstate/energy_efficiency`), CPU PL2 short-term burst limit, and Intel MSR undervolting (-70..0 mV in 5 mV steps, applied to core+cache with readback verification and BIOS/Plundervolt lock detection; locked systems show `BIOS locked`). GPU & Battery includes Intel iGPU min/max frequency, NVIDIA runtime autosuspend, NVIDIA wattage limit and battery charge limit. Footer: **Saved Presets**, **Reset**, **Verify**, **Apply**; **Verify** opens a readback dialog for the saved profile showing ✓ verified / ✗ mismatch / – skipped items. |
 
 ---
 
@@ -48,77 +81,21 @@ chmod +x installer.sh
 sudo ./installer.sh
 ```
 
-Launch from your application menu (**Power Axiom**) or run:
-
-```bash
-pwraxiom
-```
-
-Optional ultra-lightweight background daemon:
-
-```bash
-systemctl --user enable --now pwraxiom-daemon.service
-```
-
 ---
 
 ## ⚙️ Build From Source
 
-### 1. Install Build Dependencies
-
-| Distribution | Command |
+| Distribution | Build Dependencies |
 | :--- | :--- |
 | **Arch Linux** | `sudo pacman -S --needed base-devel rust cargo gtk4 glib2 libdrm dbus pciutils iw lm_sensors` |
 | **Debian / Ubuntu** | `sudo apt install -y build-essential rustc cargo libgtk-4-dev libglib2.0-dev libdbus-1-dev libdrm-dev pciutils iw lm-sensors` |
 | **Fedora / RHEL** | `sudo dnf groupinstall -y "Development Tools" && sudo dnf install -y rust cargo gtk4-devel glib2-devel dbus-devel libdrm-devel pciutils iw lm_sensors` |
 
-### 2. Verify, Test & Build
-
 ```bash
 cargo clippy -p power_axiom --no-deps -- -D warnings
 cargo test -p power_axiom
 cargo build -p power_axiom --release
-```
-
-### 3. Install Binary
-
-```bash
 sudo install -m 755 target/release/power_axiom /usr/local/bin/pwraxiom
-```
-
----
-
-## 📂 Project Structure
-
-```text
-pwraxiom/
-├── Cargo.toml                 # Workspace configuration (v0.4.0)
-├── installer.sh               # Cross-distro runtime installer & helper setup
-├── packaging/
-│   ├── pwraxiom-helper        # Allowlisted privileged helper (strict validation)
-│   ├── com.pwraxiom.policy    # Polkit action policy
-│   └── pwraxiom-daemon.service# systemd --user headless daemon unit
-├── Demos/
-│   └── dashboard.png          # Current UI screenshot
-├── src/
-│   ├── main.rs                # GTK4 entry point & headless --daemon mode
-│   ├── config.rs              # XDG persistence (theme, mode, profile, custom, presets)
-│   ├── backend/
-│   │   ├── hardware.rs        # CPU/GPU/RAPL/EPB/battery/I/O capability probing
-│   │   ├── executor.rs        # Privileged runner (root / pkexec / one-time sudo)
-│   │   ├── profiles.rs        # Profile policy engine, clamping & preview
-│   │   ├── snapshot.rs        # Baseline & previous-state snapshot/restore
-│   │   ├── battery.rs         # Battery health, ETA & AC/DC detection
-│   │   ├── watchdog.rs        # Runaway CPU process monitor + notifications
-│   │   ├── memory.rs          # Two-stage Memory Boost engine
-│   │   └── manager.rs         # Global backend state coordinator
-│   └── ui/
-│       ├── dashboard.rs       # Live /proc/stat monitoring, GPU cards & Memory Boost
-│       ├── controls.rs        # 4-mode dock & preview/apply confirmation dialogs
-│       ├── custom_setup.rs    # Collapsible 2-column Custom Setup & Saved Presets
-│       ├── settings.rs        # Theme/mode picker, tool fixer, daemon & update checker
-│       └── style.css          # Dark & Light GTK4 theme definitions
-└── gatherer/                  # Hardware telemetry crate (Mission Center / nvtop)
 ```
 
 ---

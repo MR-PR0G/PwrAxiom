@@ -10,6 +10,8 @@ const EPP_GLOB: &str = "/sys/devices/system/cpu/cpu*/cpufreq/energy_performance_
 const MAX_PERF_PCT_PATH: &str = "/sys/devices/system/cpu/intel_pstate/max_perf_pct";
 const MIN_PERF_PCT_PATH: &str = "/sys/devices/system/cpu/intel_pstate/min_perf_pct";
 const NO_TURBO_PATH: &str = "/sys/devices/system/cpu/intel_pstate/no_turbo";
+const HWP_DYNAMIC_BOOST_PATH: &str = "/sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost";
+const ENERGY_EFFICIENCY_PATH: &str = "/sys/devices/system/cpu/intel_pstate/energy_efficiency";
 const BOOST_PATH: &str = "/sys/devices/system/cpu/cpufreq/boost";
 const ASPM_POLICY_PATH: &str = "/sys/module/pcie_aspm/parameters/policy";
 const SCSI_HOST_DIR: &str = "/sys/class/scsi_host";
@@ -20,6 +22,7 @@ const NMI_WATCHDOG_PATH: &str = "/proc/sys/kernel/nmi_watchdog";
 const SWAPPINESS_PATH: &str = "/proc/sys/vm/swappiness";
 const DRM_DIR: &str = "/sys/class/drm";
 const INTEL_GPU_MAX_FREQ_GLOB: &str = "/sys/class/drm/card*/gt_max_freq_mhz";
+const INTEL_GPU_MIN_FREQ_GLOB: &str = "/sys/class/drm/card*/gt_min_freq_mhz";
 const AMD_GPU_DPM_GLOB: &str = "/sys/class/drm/card*/device/power_dpm_force_performance_level";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,7 +46,31 @@ pub struct SystemBaseline {
     #[serde(default)]
     pub intel_gpu_max_mhz: Option<u32>,
     #[serde(default)]
+    pub intel_gpu_min_mhz: Option<u32>,
+    #[serde(default)]
+    pub nvidia_power_control: Option<String>,
+    #[serde(default)]
     pub amd_gpu_dpm: Option<String>,
+    #[serde(default)]
+    pub battery_charge_limit_pct: Option<u8>,
+    #[serde(default)]
+    pub rapl_pl1_w: Option<u32>,
+    #[serde(default)]
+    pub rapl_pl2_w: Option<u32>,
+    #[serde(default)]
+    pub nvidia_pl_w: Option<u32>,
+    #[serde(default)]
+    pub ppd_profile: Option<String>,
+    #[serde(default)]
+    pub intel_epb: Option<u8>,
+    #[serde(default)]
+    pub io_scheduler: Option<String>,
+    #[serde(default)]
+    pub undervolt_mv: Option<i32>,
+    #[serde(default)]
+    pub hwp_dynamic_boost: Option<u8>,
+    #[serde(default)]
+    pub intel_energy_efficiency: Option<u8>,
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {
@@ -78,9 +105,24 @@ fn read_first_sata_alpm() -> Option<String> {
 fn read_first_intel_gpu_max_mhz() -> Option<u32> {
     let entries = fs::read_dir(DRM_DIR).ok()?;
     for entry in entries.flatten() {
-        let freq_path = entry.path().join("gt_max_freq_mhz");
-        if let Some(val) = read_trimmed(&freq_path).and_then(|s| s.parse::<u32>().ok()) {
-            return Some(val);
+        let p = entry.path();
+        for freq_path in [p.join("gt_max_freq_mhz"), p.join("gt/gt0/rps_max_freq_mhz")] {
+            if let Some(val) = read_trimmed(&freq_path).and_then(|s| s.parse::<u32>().ok()) {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+fn read_first_intel_gpu_min_mhz() -> Option<u32> {
+    let entries = fs::read_dir(DRM_DIR).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        for freq_path in [p.join("gt_min_freq_mhz"), p.join("gt/gt0/rps_min_freq_mhz")] {
+            if let Some(val) = read_trimmed(&freq_path).and_then(|s| s.parse::<u32>().ok()) {
+                return Some(val);
+            }
         }
     }
     None
@@ -98,7 +140,8 @@ fn read_first_amd_gpu_dpm() -> Option<String> {
 }
 
 fn read_wifi_power_save() -> Option<String> {
-    let dev_out = std::process::Command::new("iw").arg("dev").output().ok()?;
+    let iw = crate::backend::hardware::iw_binary();
+    let dev_out = std::process::Command::new(iw).arg("dev").output().ok()?;
     if !dev_out.status.success() {
         return None;
     }
@@ -106,7 +149,7 @@ fn read_wifi_power_save() -> Option<String> {
     let iface = stdout
         .lines()
         .find_map(|line| line.trim().strip_prefix("Interface ").map(str::trim))?;
-    let ps_out = std::process::Command::new("iw")
+    let ps_out = std::process::Command::new(iw)
         .args(["dev", iface, "get", "power_save"])
         .output()
         .ok()?;
@@ -120,12 +163,57 @@ fn read_wifi_power_save() -> Option<String> {
     })
 }
 
+fn read_ppd_profile() -> Option<String> {
+    let out = std::process::Command::new("powerprofilesctl")
+        .arg("get")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if val.is_empty() {
+        None
+    } else {
+        Some(val)
+    }
+}
+
+fn read_intel_epb() -> Option<u8> {
+    read_trimmed(Path::new(
+        "/sys/devices/system/cpu/cpu0/power/energy_perf_bias",
+    ))
+    .and_then(|s| s.parse().ok())
+}
+
+fn read_first_io_scheduler() -> Option<String> {
+    for pattern in ["/sys/block/sd", "/sys/block/nvme", "/sys/block/vd"] {
+        let Ok(entries) = fs::read_dir("/sys/block") else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !name.starts_with(pattern.trim_start_matches("/sys/block/")) {
+                continue;
+            }
+            if let Some(raw) = read_trimmed(&entry.path().join("queue/scheduler")) {
+                return Some(parse_active_policy(raw));
+            }
+        }
+    }
+    None
+}
+
 /// Captures the current system power-tuning baseline from sysfs/procfs.
 pub fn capture() -> SystemBaseline {
     SystemBaseline {
         governor: read_trimmed(Path::new(GOVERNOR_PATH)),
         epp: read_trimmed(Path::new(EPP_PATH)),
-        max_perf_pct: read_trimmed(Path::new(MAX_PERF_PCT_PATH)).and_then(|s| s.parse().ok()),
+        max_perf_pct: read_trimmed(Path::new(
+            crate::backend::hardware::max_perf_pct_path().unwrap_or(MAX_PERF_PCT_PATH),
+        ))
+        .and_then(|s| s.parse().ok()),
         no_turbo: read_trimmed(Path::new(NO_TURBO_PATH)).and_then(|s| s.parse().ok()),
         boost: read_trimmed(Path::new(BOOST_PATH)).and_then(|s| s.parse().ok()),
         aspm_policy: read_trimmed(Path::new(ASPM_POLICY_PATH)).map(parse_active_policy),
@@ -134,11 +222,31 @@ pub fn capture() -> SystemBaseline {
         dirty_writeback_cs: read_trimmed(Path::new(DIRTY_WRITEBACK_PATH))
             .and_then(|s| s.parse().ok()),
         nmi_watchdog: read_trimmed(Path::new(NMI_WATCHDOG_PATH)).and_then(|s| s.parse().ok()),
-        min_perf_pct: read_trimmed(Path::new(MIN_PERF_PCT_PATH)).and_then(|s| s.parse().ok()),
+        min_perf_pct: read_trimmed(Path::new(
+            crate::backend::hardware::min_perf_pct_path().unwrap_or(MIN_PERF_PCT_PATH),
+        ))
+        .and_then(|s| s.parse().ok()),
         wifi_power_save: read_wifi_power_save(),
         swappiness: read_trimmed(Path::new(SWAPPINESS_PATH)).and_then(|s| s.parse().ok()),
         intel_gpu_max_mhz: read_first_intel_gpu_max_mhz(),
+        intel_gpu_min_mhz: read_first_intel_gpu_min_mhz(),
+        nvidia_power_control: crate::backend::hardware::nvidia_power_control_path()
+            .and_then(|p| read_trimmed(Path::new(&p))),
         amd_gpu_dpm: read_first_amd_gpu_dpm(),
+        battery_charge_limit_pct: crate::backend::hardware::current_battery_charge_limit(),
+        rapl_pl1_w: crate::backend::hardware::current_rapl_pl1_w(),
+        rapl_pl2_w: crate::backend::hardware::current_rapl_pl2_w(),
+        nvidia_pl_w: crate::backend::hardware::current_nvidia_power_limit_w(),
+        ppd_profile: read_ppd_profile(),
+        intel_epb: read_intel_epb(),
+        io_scheduler: read_first_io_scheduler(),
+        undervolt_mv: crate::backend::undervolt::read_offsets()
+            .ok()
+            .map(|(core, _)| core),
+        hwp_dynamic_boost: read_trimmed(Path::new(HWP_DYNAMIC_BOOST_PATH))
+            .and_then(|s| s.parse().ok()),
+        intel_energy_efficiency: read_trimmed(Path::new(ENERGY_EFFICIENCY_PATH))
+            .and_then(|s| s.parse().ok()),
     }
 }
 
@@ -161,12 +269,19 @@ pub fn load_previous() -> Option<SystemBaseline> {
 }
 
 /// Saves the current system baseline ONLY if `baseline.json` does not exist yet;
-/// otherwise loads and returns the existing baseline.
+/// otherwise loads and returns the existing baseline, backfilling any fields
+/// missing from older baseline files (e.g. newly tracked settings) from the
+/// current live state without overwriting already-recorded values.
 pub fn ensure_saved() -> SystemBaseline {
     let path = baseline_path();
     if path.exists() {
         if let Some(existing) = load() {
-            return existing;
+            let current = capture();
+            let merged = merge_missing_fields(existing, &current);
+            if let Ok(json) = serde_json::to_string_pretty(&merged) {
+                let _ = fs::write(&path, json);
+            }
+            return merged;
         }
     }
     let baseline = capture();
@@ -174,6 +289,27 @@ pub fn ensure_saved() -> SystemBaseline {
         let _ = fs::write(path, json);
     }
     baseline
+}
+
+fn merge_missing_fields(existing: SystemBaseline, current: &SystemBaseline) -> SystemBaseline {
+    let Ok(mut existing_val) = serde_json::to_value(&existing) else {
+        return existing;
+    };
+    let Ok(current_val) = serde_json::to_value(current) else {
+        return existing;
+    };
+    let (Some(existing_obj), Some(current_obj)) =
+        (existing_val.as_object_mut(), current_val.as_object())
+    else {
+        return existing;
+    };
+    for (key, val) in current_obj {
+        let is_missing = existing_obj.get(key).map(|v| v.is_null()).unwrap_or(true);
+        if is_missing && !val.is_null() {
+            existing_obj.insert(key.clone(), val.clone());
+        }
+    }
+    serde_json::from_value(existing_val).unwrap_or(existing)
 }
 
 /// Captures and overwrites `previous_state.json` with the current system state.
@@ -213,7 +349,8 @@ pub fn build_restore_script(b: &SystemBaseline) -> String {
         push_glob_write(&mut script, EPP_GLOB, epp);
     }
     if let Some(pct) = b.max_perf_pct {
-        push_single_write(&mut script, MAX_PERF_PCT_PATH, &pct.to_string());
+        let path = crate::backend::hardware::max_perf_pct_path().unwrap_or(MAX_PERF_PCT_PATH);
+        push_single_write(&mut script, path, &pct.to_string());
     }
     if let Some(no_turbo) = b.no_turbo {
         push_single_write(&mut script, NO_TURBO_PATH, &no_turbo.to_string());
@@ -237,12 +374,14 @@ pub fn build_restore_script(b: &SystemBaseline) -> String {
         push_single_write(&mut script, NMI_WATCHDOG_PATH, &nmi.to_string());
     }
     if let Some(min_pct) = b.min_perf_pct {
-        push_single_write(&mut script, MIN_PERF_PCT_PATH, &min_pct.to_string());
+        let path = crate::backend::hardware::min_perf_pct_path().unwrap_or(MIN_PERF_PCT_PATH);
+        push_single_write(&mut script, path, &min_pct.to_string());
     }
     if let Some(ref wifi) = b.wifi_power_save {
+        let iw = crate::backend::hardware::iw_binary();
         script.push_str(&format!(
-            "if command -v iw >/dev/null 2>&1; then for iface in $(iw dev 2>/dev/null | awk '$1==\"Interface\"{{print $2}}'); do iw dev \"$iface\" set power_save '{}' 2>/dev/null || true; done; fi\n",
-            wifi
+            "IW={}; [ -x \"$IW\" ] || IW=iw; if command -v \"$IW\" >/dev/null 2>&1; then for iface in $($IW dev 2>/dev/null | awk '$1==\"Interface\"{{print $2}}'); do \"$IW\" dev \"$iface\" set power_save '{}' 2>/dev/null || true; done; fi\n",
+            iw, wifi
         ));
     }
     if let Some(sw) = b.swappiness {
@@ -250,9 +389,84 @@ pub fn build_restore_script(b: &SystemBaseline) -> String {
     }
     if let Some(mhz) = b.intel_gpu_max_mhz {
         push_glob_write(&mut script, INTEL_GPU_MAX_FREQ_GLOB, &mhz.to_string());
+        push_glob_write(
+            &mut script,
+            "/sys/class/drm/card*/gt/gt0/rps_max_freq_mhz",
+            &mhz.to_string(),
+        );
+    }
+    if let Some(mhz) = b.intel_gpu_min_mhz {
+        push_glob_write(&mut script, INTEL_GPU_MIN_FREQ_GLOB, &mhz.to_string());
+        push_glob_write(
+            &mut script,
+            "/sys/class/drm/card*/gt/gt0/rps_min_freq_mhz",
+            &mhz.to_string(),
+        );
+    }
+    if let Some(ref ctrl) = b.nvidia_power_control {
+        if let Some(path) = crate::backend::hardware::nvidia_power_control_path() {
+            push_single_write(&mut script, &path, ctrl);
+        }
     }
     if let Some(ref dpm) = b.amd_gpu_dpm {
         push_glob_write(&mut script, AMD_GPU_DPM_GLOB, dpm);
+    }
+    if let Some(limit) = b.battery_charge_limit_pct {
+        push_glob_write(
+            &mut script,
+            "/sys/class/power_supply/BAT*/charge_control_end_threshold",
+            &limit.to_string(),
+        );
+        let mode = if limit < 100 { 1 } else { 0 };
+        script.push_str(&format!(
+            "for f in /sys/bus/platform/drivers/ideapad_acpi/*/conservation_mode /sys/bus/platform/devices/VPC2004:*/conservation_mode; do [ -w \"$f\" ] && printf '%s\\n' '{}' > \"$f\" || true; done\n",
+            mode
+        ));
+    }
+    if let Some(pl1_w) = b.rapl_pl1_w {
+        let target_uw = pl1_w as u64 * 1_000_000;
+        script.push_str(&format!(
+            "for p in /sys/class/powercap/intel-rapl:* /sys/class/powercap/intel-rapl/intel-rapl:*; do [ -f \"$p/name\" ] || continue; grep -q '^package' \"$p/name\" || continue; [ -w \"$p/constraint_0_power_limit_uw\" ] && printf '%s\\n' '{}' > \"$p/constraint_0_power_limit_uw\" || true; done\n",
+            target_uw
+        ));
+    }
+    if let Some(pl2_w) = b.rapl_pl2_w {
+        let target_uw = pl2_w as u64 * 1_000_000;
+        script.push_str(&format!(
+            "for p in /sys/class/powercap/intel-rapl:* /sys/class/powercap/intel-rapl/intel-rapl:*; do [ -f \"$p/name\" ] || continue; grep -q '^package' \"$p/name\" || continue; [ -w \"$p/constraint_1_power_limit_uw\" ] && printf '%s\\n' '{}' > \"$p/constraint_1_power_limit_uw\" || true; done\n",
+            target_uw
+        ));
+    }
+    if let Some(nv_w) = b.nvidia_pl_w {
+        script.push_str(&format!(
+            "if command -v nvidia-smi >/dev/null 2>&1; then nvidia-smi -pl {} >/dev/null 2>&1 || true; fi\n",
+            nv_w
+        ));
+    }
+    if let Some(epb) = b.intel_epb {
+        push_glob_write(
+            &mut script,
+            "/sys/devices/system/cpu/cpu*/power/energy_perf_bias",
+            &epb.to_string(),
+        );
+    }
+    if let Some(hwp) = b.hwp_dynamic_boost {
+        push_single_write(&mut script, HWP_DYNAMIC_BOOST_PATH, &hwp.to_string());
+    }
+    if let Some(ee) = b.intel_energy_efficiency {
+        push_single_write(&mut script, ENERGY_EFFICIENCY_PATH, &ee.to_string());
+    }
+    if let Some(ref sched) = b.io_scheduler {
+        script.push_str(&format!(
+            "for f in /sys/block/sd*/queue/scheduler /sys/block/nvme*/queue/scheduler /sys/block/vd*/queue/scheduler; do [ -w \"$f\" ] && printf '%s\\n' '{}' > \"$f\" || true; done\n",
+            sched
+        ));
+    }
+    if let Some(uv) = b.undervolt_mv {
+        script.push_str(&format!(
+            "if command -v pwraxiom >/dev/null 2>&1; then pwraxiom --msr-undervolt '{}' >/dev/null 2>&1 || true; fi\n",
+            uv
+        ));
     }
 
     script
@@ -279,7 +493,19 @@ mod tests {
             wifi_power_save: Some("off".to_string()),
             swappiness: Some(60),
             intel_gpu_max_mhz: Some(1150),
+            intel_gpu_min_mhz: Some(350),
+            nvidia_power_control: Some("on".to_string()),
             amd_gpu_dpm: Some("auto".to_string()),
+            battery_charge_limit_pct: Some(80),
+            rapl_pl1_w: Some(45),
+            rapl_pl2_w: Some(70),
+            nvidia_pl_w: Some(50),
+            ppd_profile: Some("balanced".to_string()),
+            intel_epb: Some(6),
+            io_scheduler: Some("mq-deadline".to_string()),
+            undervolt_mv: Some(-50),
+            hwp_dynamic_boost: Some(1),
+            intel_energy_efficiency: Some(0),
         };
 
         let script = build_restore_script(&baseline);
@@ -299,7 +525,18 @@ mod tests {
         assert!(script.contains("set power_save 'off'"));
         assert!(script.contains(SWAPPINESS_PATH));
         assert!(script.contains(INTEL_GPU_MAX_FREQ_GLOB));
+        assert!(script.contains(INTEL_GPU_MIN_FREQ_GLOB));
         assert!(script.contains(AMD_GPU_DPM_GLOB));
+        assert!(script.contains("/sys/class/power_supply/BAT*/charge_control_end_threshold"));
+        assert!(script.contains("conservation_mode"));
+        assert!(script.contains("constraint_0_power_limit_uw"));
+        assert!(script.contains("constraint_1_power_limit_uw"));
+        assert!(script.contains("nvidia-smi -pl 50"));
+        assert!(script.contains("energy_perf_bias"));
+        assert!(script.contains("mq-deadline"));
+        assert!(script.contains("--msr-undervolt"));
+        assert!(script.contains(HWP_DYNAMIC_BOOST_PATH));
+        assert!(script.contains(ENERGY_EFFICIENCY_PATH));
     }
 
     #[test]

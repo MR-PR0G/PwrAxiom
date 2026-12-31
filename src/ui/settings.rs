@@ -1,17 +1,18 @@
 use glib::clone;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, CssProvider, Expander, Label, Orientation, PolicyType,
-    ScrolledWindow, Switch, Window,
+    Align, Box as GtkBox, Button, CssProvider, Expander, GestureClick, Image, Label, Orientation,
+    PasswordEntry, PolicyType, ProgressBar, ScrolledWindow, Switch, Window,
 };
 use serde::{Deserialize, Serialize};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::backend::{ApplyError, BackendManager};
+use crate::backend::{error_log, ApplyError, BackendManager};
 use crate::config;
+use crate::ui::widgets::{AxiomSlider, ChoiceSlider};
 
 pub type StdBox<T> = std::boxed::Box<T>;
 pub type DialogFn = StdBox<dyn Fn(Option<&Window>, &str, &str)>;
@@ -98,6 +99,7 @@ pub fn apply_theme(base_color: &str) {
     }
 
     config::save_theme(color);
+    crate::ui::widgets::redraw_all_sliders();
 }
 
 pub fn load_saved_theme() {
@@ -214,7 +216,526 @@ fn is_remote_newer(remote: &str, local: &str) -> bool {
     false
 }
 
+fn open_restore_sudo_dialog(
+    parent_win: Option<Window>,
+    dialog_fn: Rc<DialogFn>,
+    reason: &str,
+) {
+    let dialog = Window::builder()
+        .title("Restore Baseline")
+        .modal(true)
+        .default_width(420)
+        .default_height(240)
+        .resizable(false)
+        .build();
+    dialog.add_css_class("auth-win");
+    if config::load_theme_mode() == "light" {
+        dialog.add_css_class("light-theme");
+    }
+    if let Some(ref parent) = parent_win {
+        dialog.set_transient_for(Some(parent));
+    }
+
+    let vbox = GtkBox::new(Orientation::Vertical, 12);
+    vbox.set_margin_top(24);
+    vbox.set_margin_bottom(24);
+    vbox.set_margin_start(24);
+    vbox.set_margin_end(24);
+    vbox.set_valign(Align::Center);
+    vbox.set_halign(Align::Center);
+
+    let title_lbl = Label::builder()
+        .label("Restore Baseline")
+        .css_classes(["auth-title"])
+        .build();
+    let desc_lbl = Label::builder()
+        .label(reason)
+        .css_classes(["auth-desc"])
+        .wrap(true)
+        .justify(gtk4::Justification::Center)
+        .build();
+
+    let pwd_entry = PasswordEntry::builder()
+        .placeholder_text("One-time sudo password")
+        .css_classes(["auth-entry"])
+        .width_request(300)
+        .build();
+    pwd_entry.set_alignment(0.5);
+
+    let btn_row = GtkBox::new(Orientation::Horizontal, 12);
+    btn_row.set_halign(Align::Center);
+    let cancel_btn = Button::with_label("Cancel");
+    cancel_btn.add_css_class("git-btn");
+    let restore_btn = Button::with_label("Restore");
+    restore_btn.add_css_class("boost-btn-style");
+
+    cancel_btn.connect_clicked(clone!(@weak dialog => move |_| dialog.close()));
+
+    restore_btn.connect_clicked(clone!(
+        @weak dialog, @weak pwd_entry, @strong dialog_fn, @strong parent_win => move |_| {
+            let pwd = pwd_entry.text().to_string();
+            if pwd.is_empty() {
+                return;
+            }
+            pwd_entry.set_text("");
+            dialog.close();
+            start_restore_async(parent_win.clone(), dialog_fn.clone(), Some(pwd));
+        }
+    ));
+
+    pwd_entry.connect_activate(clone!(@weak restore_btn => move |_| {
+        restore_btn.activate();
+    }));
+
+    btn_row.append(&cancel_btn);
+    btn_row.append(&restore_btn);
+    vbox.append(&title_lbl);
+    vbox.append(&desc_lbl);
+    vbox.append(&pwd_entry);
+    vbox.append(&btn_row);
+    dialog.set_child(Some(&vbox));
+    dialog.present();
+    pwd_entry.grab_focus();
+}
+
+fn start_restore_async(
+    parent_win: Option<Window>,
+    dialog_fn: Rc<DialogFn>,
+    sudo_password: Option<String>,
+) {
+    let dialog = Window::builder()
+        .title("Restoring Baseline")
+        .modal(true)
+        .default_width(400)
+        .default_height(190)
+        .resizable(false)
+        .build();
+    dialog.add_css_class("auth-win");
+    if config::load_theme_mode() == "light" {
+        dialog.add_css_class("light-theme");
+    }
+    if let Some(ref parent) = parent_win {
+        dialog.set_transient_for(Some(parent));
+    }
+
+    let vbox = GtkBox::new(Orientation::Vertical, 12);
+    vbox.set_margin_top(24);
+    vbox.set_margin_bottom(24);
+    vbox.set_margin_start(24);
+    vbox.set_margin_end(24);
+    vbox.set_valign(Align::Center);
+    vbox.set_halign(Align::Center);
+
+    let status_lbl = Label::builder()
+        .label("Restoring saved system baseline...")
+        .css_classes(["auth-title"])
+        .build();
+    let progress_bar = ProgressBar::builder()
+        .css_classes(["mem-bar"])
+        .hexpand(true)
+        .width_request(320)
+        .build();
+    progress_bar.pulse();
+
+    vbox.append(&status_lbl);
+    vbox.append(&progress_bar);
+    dialog.set_child(Some(&vbox));
+    dialog.present();
+
+    let (tx, rx) =
+        std::sync::mpsc::channel::<Result<crate::backend::ApplyReport, ApplyError>>();
+    std::thread::spawn(move || {
+        let res = crate::backend::profiles::ProfileRegistry::restore_baseline(
+            sudo_password.as_deref(),
+        );
+        drop(sudo_password);
+        let _ = tx.send(res);
+    });
+
+    glib::timeout_add_local(
+        Duration::from_millis(80),
+        clone!(
+            @weak dialog, @weak progress_bar, @strong parent_win, @strong dialog_fn
+            => @default-return glib::ControlFlow::Break, move || {
+                match rx.try_recv() {
+                    Ok(res) => {
+                        dialog.close();
+                        match res {
+                            Ok(report) => {
+                                (*dialog_fn)(
+                                    parent_win.as_ref(),
+                                    "Baseline Restored",
+                                    &report.summary(),
+                                );
+                            }
+                            Err(ApplyError::NeedsSudoPassword(msg)) => {
+                                open_restore_sudo_dialog(
+                                    parent_win.clone(),
+                                    dialog_fn.clone(),
+                                    &msg,
+                                );
+                            }
+                            Err(ApplyError::Failed(msg)) => {
+                                let lower = msg.to_ascii_lowercase();
+                                if lower.contains("timed out")
+                                    || lower.contains("password")
+                                    || lower.contains("authentication")
+                                    || lower.contains("authoriz")
+                                {
+                                    open_restore_sudo_dialog(
+                                        parent_win.clone(),
+                                        dialog_fn.clone(),
+                                        &msg,
+                                    );
+                                } else {
+                                    (*dialog_fn)(
+                                        parent_win.as_ref(),
+                                        "Restore Failed",
+                                        &msg,
+                                    );
+                                }
+                            }
+                        }
+                        glib::ControlFlow::Break
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        progress_bar.pulse();
+                        glib::ControlFlow::Continue
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        dialog.close();
+                        let msg = "Background worker terminated unexpectedly during baseline restore.";
+                        error_log::record("Restore", msg);
+                        (*dialog_fn)(
+                            parent_win.as_ref(),
+                            "Restore Failed",
+                            msg,
+                        );
+                        glib::ControlFlow::Break
+                    }
+                }
+            }
+        ),
+    );
+}
+
 /// Opens the redesigned, crisp Settings modal popup.
+fn copy_to_clipboard(text: &str) {
+    if let Some(display) = gtk4::gdk::Display::default() {
+        display.clipboard().set_text(text);
+    }
+}
+
+fn error_row_box(entry: &error_log::ErrorEntry, compact: bool) -> GtkBox {
+    let row = GtkBox::new(Orientation::Vertical, 3);
+    row.add_css_class(if compact {
+        "error-row-compact"
+    } else {
+        "error-row"
+    });
+    let meta = GtkBox::new(Orientation::Horizontal, 6);
+    let src = Label::builder()
+        .label(&entry.source)
+        .css_classes(["error-source-badge"])
+        .halign(Align::Start)
+        .build();
+    let time = Label::builder()
+        .label(error_log::relative_time(entry.timestamp))
+        .css_classes(["auth-sub"])
+        .halign(Align::Start)
+        .hexpand(true)
+        .build();
+    meta.append(&src);
+    meta.append(&time);
+    if !compact {
+        let copy_btn = Button::with_label("Copy");
+        copy_btn.add_css_class("git-btn");
+        copy_btn.add_css_class("error-copy-btn");
+        let text = format!(
+            "[{}] {}: {}",
+            error_log::relative_time(entry.timestamp),
+            entry.source,
+            entry.message
+        );
+        copy_btn.connect_clicked(move |btn| {
+            copy_to_clipboard(&text);
+            btn.set_label("Copied");
+            let btn_w = btn.downgrade();
+            glib::timeout_add_local_once(Duration::from_millis(1200), move || {
+                if let Some(b) = btn_w.upgrade() {
+                    b.set_label("Copy");
+                }
+            });
+        });
+        meta.append(&copy_btn);
+    }
+    row.append(&meta);
+    let msg_text = if compact {
+        let chars: Vec<char> = entry.message.chars().collect();
+        if chars.len() > 140 {
+            format!("{}…", chars[..140].iter().collect::<String>())
+        } else {
+            entry.message.clone()
+        }
+    } else {
+        entry.message.clone()
+    };
+    let msg = Label::builder()
+        .label(&msg_text)
+        .css_classes(["error-row-message"])
+        .halign(Align::Start)
+        .wrap(true)
+        .wrap_mode(gtk4::pango::WrapMode::WordChar)
+        .selectable(!compact)
+        .xalign(0.0)
+        .build();
+    row.append(&msg);
+    row
+}
+
+fn fill_errors_list(list: &GtkBox, entries: &[error_log::ErrorEntry], compact: bool) {
+    while let Some(child) = list.first_child() {
+        list.remove(&child);
+    }
+    if entries.is_empty() {
+        list.append(
+            &Label::builder()
+                .label("No errors recorded — everything is running cleanly.")
+                .css_classes(["auth-sub"])
+                .halign(Align::Start)
+                .wrap(true)
+                .build(),
+        );
+        return;
+    }
+    for entry in entries {
+        list.append(&error_row_box(entry, compact));
+    }
+}
+
+fn error_count_text(count: usize) -> String {
+    if count == 0 {
+        "No errors recorded".to_string()
+    } else if count == 1 {
+        "1 recorded error".to_string()
+    } else {
+        format!("{} recorded errors", count)
+    }
+}
+
+fn open_errors_popup(parent: &Window, refresh_card: Rc<dyn Fn()>) {
+    let popup = Window::builder()
+        .title("Recent Errors — Power Axiom")
+        .modal(true)
+        .default_width(640)
+        .default_height(480)
+        .resizable(true)
+        .build();
+    popup.add_css_class("auth-win");
+    popup.add_css_class("errors-popup");
+    popup.set_transient_for(Some(parent));
+    popup.set_opacity(0.0);
+
+    let root = GtkBox::new(Orientation::Vertical, 10);
+    root.set_margin_top(18);
+    root.set_margin_bottom(18);
+    root.set_margin_start(18);
+    root.set_margin_end(18);
+
+    let header = GtkBox::new(Orientation::Horizontal, 8);
+    let title = Label::builder()
+        .label("RECENT ERRORS")
+        .css_classes(["auth-title"])
+        .halign(Align::Start)
+        .hexpand(true)
+        .build();
+    let close_btn = Button::with_label("Close");
+    close_btn.add_css_class("git-btn");
+    close_btn.connect_clicked(clone!(@weak popup => move |_| popup.close()));
+    header.append(&title);
+    header.append(&close_btn);
+
+    let toolbar = GtkBox::new(Orientation::Horizontal, 8);
+    let count_lbl = Label::builder()
+        .label("")
+        .css_classes(["error-count-label"])
+        .halign(Align::Start)
+        .hexpand(true)
+        .build();
+    let copy_all_btn = Button::with_label("Copy All");
+    copy_all_btn.add_css_class("git-btn");
+    let clear_btn = Button::with_label("Clear All");
+    clear_btn.add_css_class("git-btn");
+    clear_btn.add_css_class("error-clear-btn");
+    toolbar.append(&count_lbl);
+    toolbar.append(&copy_all_btn);
+    toolbar.append(&clear_btn);
+
+    let list_box = GtkBox::new(Orientation::Vertical, 8);
+    let scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::External)
+        .vexpand(true)
+        .css_classes(["hidden-scroll"])
+        .child(&list_box)
+        .build();
+
+    let refresh_popup: Rc<dyn Fn()> = {
+        let list_box = list_box.clone();
+        let count_lbl = count_lbl.clone();
+        let refresh_card = refresh_card.clone();
+        Rc::new(move || {
+            let entries = error_log::recent(100);
+            let count = error_log::count();
+            count_lbl.set_label(&error_count_text(count));
+            if count > 0 {
+                count_lbl.add_css_class("error-count-alert");
+            } else {
+                count_lbl.remove_css_class("error-count-alert");
+            }
+            fill_errors_list(&list_box, &entries, false);
+            refresh_card();
+        })
+    };
+    refresh_popup();
+
+    copy_all_btn.connect_clicked(move |btn| {
+        let entries = error_log::recent(100);
+        let text = entries
+            .iter()
+            .map(|e| {
+                format!(
+                    "[{}] {}: {}",
+                    error_log::relative_time(e.timestamp),
+                    e.source,
+                    e.message
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        copy_to_clipboard(&text);
+        btn.set_label("Copied");
+        let btn_w = btn.downgrade();
+        glib::timeout_add_local_once(Duration::from_millis(1200), move || {
+            if let Some(b) = btn_w.upgrade() {
+                b.set_label("Copy All");
+            }
+        });
+    });
+
+    {
+        let refresh_popup = refresh_popup.clone();
+        clear_btn.connect_clicked(move |_| {
+            error_log::clear();
+            refresh_popup();
+        });
+    }
+
+    root.append(&header);
+    root.append(&toolbar);
+    root.append(&scroll);
+    popup.set_child(Some(&root));
+    popup.present();
+
+    let step = Rc::new(Cell::new(0u32));
+    glib::timeout_add_local(
+        Duration::from_millis(16),
+        clone!(@weak popup => @default-return glib::ControlFlow::Break, move || {
+            let next = step.get() + 1;
+            step.set(next);
+            popup.set_opacity((next as f64 / 12.0).min(1.0));
+            if next >= 12 {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        }),
+    );
+}
+
+fn build_errors_card(parent: &Window) -> GtkBox {
+    let card = build_card_container("Recent Errors");
+    let row = GtkBox::new(Orientation::Horizontal, 8);
+    row.add_css_class("error-summary-row");
+    row.set_valign(Align::Center);
+    row.set_hexpand(true);
+
+    let icon = Image::from_icon_name("dialog-warning-symbolic");
+    icon.set_pixel_size(16);
+    icon.add_css_class("error-summary-icon");
+    icon.set_valign(Align::Center);
+
+    let summary = Label::builder()
+        .label("No recent errors")
+        .css_classes(["error-summary-text"])
+        .halign(Align::Start)
+        .valign(Align::Center)
+        .hexpand(true)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .single_line_mode(true)
+        .build();
+
+    let view_btn = Button::with_label("View");
+    view_btn.add_css_class("git-btn");
+    view_btn.add_css_class("error-view-btn");
+    view_btn.set_valign(Align::Center);
+    view_btn.set_tooltip_text(Some("Open recent errors"));
+
+    let refresh_card: Rc<dyn Fn()> = {
+        let summary = summary.clone();
+        let icon = icon.clone();
+        let row = row.clone();
+        Rc::new(move || {
+            let count = error_log::count();
+            if count == 0 {
+                summary.set_label("No recent errors");
+                summary.remove_css_class("error-count-alert");
+                row.remove_css_class("error-summary-alert");
+                icon.remove_css_class("error-summary-icon-alert");
+            } else {
+                let latest = error_log::recent(1)
+                    .into_iter()
+                    .next()
+                    .map(|e| e.message)
+                    .unwrap_or_default();
+                let plural = if count == 1 { "" } else { "s" };
+                summary.set_label(&format!("{} recent error{} · {}", count, plural, latest));
+                summary.add_css_class("error-count-alert");
+                row.add_css_class("error-summary-alert");
+                icon.add_css_class("error-summary-icon-alert");
+            }
+        })
+    };
+    refresh_card();
+
+    {
+        let parent_w = parent.downgrade();
+        let refresh_card = refresh_card.clone();
+        view_btn.connect_clicked(move |_| {
+            if let Some(p) = parent_w.upgrade() {
+                open_errors_popup(&p, refresh_card.clone());
+            }
+        });
+    }
+    {
+        let parent_w = parent.downgrade();
+        let refresh_card = refresh_card.clone();
+        let gesture = GestureClick::new();
+        gesture.connect_released(move |_, _, _, _| {
+            if let Some(p) = parent_w.upgrade() {
+                open_errors_popup(&p, refresh_card.clone());
+            }
+        });
+        row.add_controller(gesture);
+    }
+
+    row.append(&icon);
+    row.append(&summary);
+    row.append(&view_btn);
+    card.append(&row);
+    card
+}
+
 pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogFn) {
     let dialog = Window::builder()
         .title("Settings — Power Axiom")
@@ -366,6 +887,7 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
     let d_err_rc = open_dialog_rc.clone();
     daemon_sw.connect_state_set(clone!(@weak dialog => @default-return glib::Propagation::Proceed, move |sw, desired| {
         if let Err(e) = toggle_daemon(desired) {
+            error_log::record("Daemon", &e);
             sw.set_active(!desired);
             (*d_err_rc)(Some(&dialog), "Daemon Error", &e);
             return glib::Propagation::Stop;
@@ -486,6 +1008,199 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
     tools_card.append(&tools_expander);
     scroll_content.append(&tools_card);
 
+    // ---- 3.5. Smart Automation (AC/Battery Threshold & Per-App Boost) ----
+    let auto_card = build_card_container("Automation");
+    let auto_state = Rc::new(RefCell::new(config::load_automation()));
+
+    let notify_sw = Switch::new();
+    notify_sw.set_active(auto_state.borrow().notifications_enabled);
+    notify_sw.set_valign(Align::Center);
+
+    let auto_bat_sw = Switch::new();
+    auto_bat_sw.set_active(auto_state.borrow().auto_battery_enabled);
+    auto_bat_sw.set_valign(Align::Center);
+    auto_card.append(&create_row("Auto AC / Battery Switch", &auto_bat_sw));
+
+    let thresh_scale = AxiomSlider::new(
+        "Low Battery Threshold (%)",
+        10.0,
+        80.0,
+        5.0,
+        auto_state.borrow().battery_threshold_pct as f64,
+        |v| format!("{:.0}%", v),
+    );
+    auto_card.append(thresh_scale.root());
+
+    let ppd_opts = ["power-saver", "balanced", "performance"];
+    let ac_idx = ppd_opts
+        .iter()
+        .position(|&s| s == auto_state.borrow().ac_profile.as_str())
+        .unwrap_or(1);
+    let ac_dd = ChoiceSlider::choice("On AC Power", &ppd_opts, ac_idx);
+    auto_card.append(ac_dd.root());
+
+    let bat_idx = ppd_opts
+        .iter()
+        .position(|&s| s == auto_state.borrow().battery_profile.as_str())
+        .unwrap_or(0);
+    let bat_dd = ChoiceSlider::choice("On Battery", &ppd_opts, bat_idx);
+    auto_card.append(bat_dd.root());
+
+    let per_app_sw = Switch::new();
+    per_app_sw.set_active(auto_state.borrow().per_app_enabled);
+    per_app_sw.set_valign(Align::Center);
+    auto_card.append(&create_row("Per-App Performance Boost", &per_app_sw));
+
+    let per_app_entry = gtk4::Entry::builder()
+        .text(&auto_state.borrow().per_app_list)
+        .placeholder_text("steam,blender,obs,lutris")
+        .css_classes(["auth-entry"])
+        .hexpand(true)
+        .build();
+    auto_card.append(&Label::builder()
+        .label("Boost when running (comma-separated process names):")
+        .css_classes(["auth-sub"])
+        .halign(Align::Start)
+        .build());
+    auto_card.append(&per_app_entry);
+
+    let guardian_cpu_scale = AxiomSlider::new(
+        "CPU Usage Threshold (%)",
+        30.0,
+        100.0,
+        5.0,
+        auto_state.borrow().guardian_cpu_pct as f64,
+        |v| format!("{:.0}%", v),
+    );
+
+    let guardian_ram_scale = AxiomSlider::new(
+        "RAM Usage Threshold (%)",
+        5.0,
+        90.0,
+        5.0,
+        auto_state.borrow().guardian_ram_pct as f64,
+        |v| format!("{:.0}%", v),
+    );
+
+    let guardian_gpu_scale = AxiomSlider::new(
+        "GPU Usage Threshold (%)",
+        30.0,
+        100.0,
+        5.0,
+        auto_state.borrow().guardian_gpu_pct as f64,
+        |v| format!("{:.0}%", v),
+    );
+
+    let guardian_temp_scale = AxiomSlider::new(
+        "CPU / GPU Temperature Threshold (°C)",
+        60.0,
+        105.0,
+        1.0,
+        auto_state.borrow().guardian_temp_c as f64,
+        |v| format!("{:.0}°C", v),
+    );
+
+    let save_auto: Rc<dyn Fn()> = Rc::new({
+        let auto_state = auto_state.clone();
+        let auto_bat_sw = auto_bat_sw.clone();
+        let thresh_scale = thresh_scale.clone();
+        let ac_dd = ac_dd.clone();
+        let bat_dd = bat_dd.clone();
+        let per_app_sw = per_app_sw.clone();
+        let per_app_entry = per_app_entry.clone();
+        let notify_sw = notify_sw.clone();
+        let guardian_cpu_scale = guardian_cpu_scale.clone();
+        let guardian_ram_scale = guardian_ram_scale.clone();
+        let guardian_gpu_scale = guardian_gpu_scale.clone();
+        let guardian_temp_scale = guardian_temp_scale.clone();
+        move || {
+            let mut st = auto_state.borrow_mut();
+            st.auto_battery_enabled = auto_bat_sw.is_active();
+            st.battery_threshold_pct = thresh_scale.value().round().clamp(10.0, 80.0) as u8;
+            st.ac_profile = ppd_opts
+                .get(ac_dd.index())
+                .copied()
+                .unwrap_or("balanced")
+                .to_string();
+            st.battery_profile = ppd_opts
+                .get(bat_dd.index())
+                .copied()
+                .unwrap_or("power-saver")
+                .to_string();
+            st.low_battery_profile = "power-saver".to_string();
+            st.per_app_enabled = per_app_sw.is_active();
+            st.per_app_list = per_app_entry.text().to_string();
+            st.notifications_enabled = notify_sw.is_active();
+            st.guardian_cpu_pct = guardian_cpu_scale.value().round().clamp(30.0, 100.0) as u8;
+            st.guardian_ram_pct = guardian_ram_scale.value().round().clamp(5.0, 90.0) as u8;
+            st.guardian_gpu_pct = guardian_gpu_scale.value().round().clamp(30.0, 100.0) as u8;
+            st.guardian_temp_c = guardian_temp_scale.value().round().clamp(60.0, 105.0) as u8;
+            config::save_automation(&st);
+        }
+    });
+
+    let s1 = save_auto.clone();
+    auto_bat_sw.connect_active_notify(move |_| s1());
+    let s2 = save_auto.clone();
+    thresh_scale.connect_changed(move |_| s2());
+    let s3 = save_auto.clone();
+    ac_dd.connect_changed(move |_| s3());
+    let s4 = save_auto.clone();
+    bat_dd.connect_changed(move |_| s4());
+    let s5 = save_auto.clone();
+    per_app_sw.connect_active_notify(move |_| s5());
+    let s6 = save_auto.clone();
+    notify_sw.connect_active_notify(move |_| s6());
+    let s7 = save_auto.clone();
+    guardian_cpu_scale.connect_changed(move |_| s7());
+    let s8 = save_auto.clone();
+    guardian_ram_scale.connect_changed(move |_| s8());
+    let s9 = save_auto.clone();
+    guardian_gpu_scale.connect_changed(move |_| s9());
+    let s10 = save_auto.clone();
+    guardian_temp_scale.connect_changed(move |_| s10());
+    per_app_entry.connect_changed(move |_| save_auto());
+
+    auto_card.append(
+        &Label::builder()
+            .label("Applied automatically when Background Daemon is enabled above.")
+            .css_classes(["auth-sub"])
+            .wrap(true)
+            .halign(Align::Start)
+            .build(),
+    );
+
+    scroll_content.append(&auto_card);
+
+    // ---- 3.6. Notifications (High-Load App & Thermal Alerts) ----
+    let notif_card = build_card_container("Notifications");
+    notif_card.append(&create_row("Health Guardian Alerts", &notify_sw));
+    notif_card.append(
+        &Label::builder()
+            .label("Desktop alerts when an app exceeds CPU, RAM, or GPU limits, or when CPU/GPU temperature stays high (requires Background Daemon).")
+            .css_classes(["auth-sub"])
+            .wrap(true)
+            .halign(Align::Start)
+            .build(),
+    );
+    notif_card.append(guardian_cpu_scale.root());
+    notif_card.append(guardian_ram_scale.root());
+    notif_card.append(guardian_gpu_scale.root());
+    notif_card.append(guardian_temp_scale.root());
+    notif_card.append(
+        &Label::builder()
+            .label("Process alerts include Kill Process, Ignore, and Mute 1h actions. CPU usage is shown as single-core % and total CPU %. Thresholds are applied by the Background Daemon.")
+            .css_classes(["auth-sub"])
+            .wrap(true)
+            .halign(Align::Start)
+            .build(),
+    );
+    scroll_content.append(&notif_card);
+
+    // ---- 3.7. Recent Errors (count + smooth inspect popup with copy/clear) ----
+    let errors_card = build_errors_card(&dialog);
+    scroll_content.append(&errors_card);
+
     // ---- 4. System Safety & Baseline ----
     let safety_card = build_card_container("System Safety");
     let baseline_desc = if crate::backend::snapshot::load().is_some() {
@@ -498,20 +1213,20 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
         .css_classes(["git-btn"])
         .build();
     let restore_dialog_rc = open_dialog_rc.clone();
-    restore_btn.connect_clicked(clone!(@weak dialog => move |_| {
-        let res = match BackendManager::global().lock() {
-            Ok(mut mgr) => mgr.restore_baseline(None),
-            Err(_) => Err(ApplyError::Failed(
-                "Failed to acquire backend lock.".to_string(),
-            )),
-        };
-        match res {
-            Ok(report) => (*restore_dialog_rc)(Some(&dialog), "Baseline Restored", &report.summary()),
-            Err(ApplyError::NeedsSudoPassword(msg)) | Err(ApplyError::Failed(msg)) => {
-                (*restore_dialog_rc)(Some(&dialog), "Restore Baseline", &msg)
+    restore_btn.connect_clicked(clone!(
+        @weak dialog, @strong restore_dialog_rc => move |_| {
+            let parent = Some(dialog.clone());
+            if crate::backend::executor::is_root() {
+                start_restore_async(parent, restore_dialog_rc.clone(), None);
+            } else {
+                open_restore_sudo_dialog(
+                    parent,
+                    restore_dialog_rc.clone(),
+                    "Enter your administrator password to restore the saved system baseline.",
+                );
             }
         }
-    }));
+    ));
     safety_card.append(&create_row(baseline_desc, &restore_btn));
     scroll_content.append(&safety_card);
 

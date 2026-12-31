@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
@@ -34,12 +34,25 @@ pub struct HardwareCapabilities {
     pub nvidia_max_w: Option<u32>,
     pub has_rapl_pl1: bool,
     pub rapl_pl1_max_w: Option<u32>,
+    pub has_rapl_pl2: bool,
+    pub rapl_pl2_max_w: Option<u32>,
     pub has_iw: bool,
     pub cpu_min_freq_khz: Option<u64>,
     pub cpu_max_freq_khz: Option<u64>,
     pub has_charge_limit: bool,
+    pub charge_limit_conservation: bool,
     pub has_intel_epb: bool,
     pub available_io_schedulers: Vec<String>,
+    pub is_intel_cpu: bool,
+    pub is_amd_cpu: bool,
+    pub has_wifi_device: bool,
+    pub has_swappiness: bool,
+    pub has_writeback: bool,
+    pub has_cores_online: bool,
+    pub has_msr_undervolt: bool,
+    pub has_nvidia_runtime_pm: bool,
+    pub has_hwp_dynamic_boost: bool,
+    pub has_intel_energy_efficiency: bool,
 }
 
 pub struct HardwareManager;
@@ -85,6 +98,20 @@ impl HardwareManager {
             (None, None)
         };
         let rapl_pl1_max_w = find_rapl_pl1_max_w();
+        let rapl_pl2_max_w = find_rapl_pl2_max_w();
+        let has_charge_threshold = find_charge_control_end_threshold().is_some();
+        let has_conservation = find_conservation_mode().is_some();
+        let vendor = detect_cpu_vendor();
+        let is_intel_cpu = vendor
+            .as_deref()
+            .map(|v| v.contains("Intel"))
+            .unwrap_or_else(|| self.has_intel_pstate());
+        let is_amd_cpu = vendor
+            .as_deref()
+            .map(|v| v.contains("AMD"))
+            .unwrap_or_else(|| self.has_amd_pstate());
+        let has_msr_undervolt = is_intel_cpu
+            && (Path::new("/dev/cpu/0/msr").exists() || Path::new("/sys/module/msr").exists());
 
         HardwareCapabilities {
             cpu_count,
@@ -94,7 +121,7 @@ impl HardwareManager {
             has_intel_pstate: self.has_intel_pstate(),
             has_intel_no_turbo: Path::new("/sys/devices/system/cpu/intel_pstate/no_turbo").exists(),
             has_amd_pstate: self.has_amd_pstate(),
-            has_cpufreq_boost: self.has_amd_cpu(),
+            has_cpufreq_boost: Path::new("/sys/devices/system/cpu/cpufreq/boost").exists(),
             has_pcie_aspm: self.has_pcie_aspm(),
             available_aspm_policies,
             has_sata_storage: self.has_sata_storage(),
@@ -107,8 +134,7 @@ impl HardwareManager {
             active_daemons: detect_active_power_daemons(),
             has_powerprofilesctl: command_exists("powerprofilesctl"),
             has_tuned_adm: command_exists("tuned-adm"),
-            has_max_perf_pct: Path::new("/sys/devices/system/cpu/intel_pstate/max_perf_pct")
-                .exists(),
+            has_max_perf_pct: max_perf_pct_path().is_some(),
             has_intel_gpu_freq: intel_gpu_max_mhz.is_some(),
             intel_gpu_min_mhz,
             intel_gpu_max_mhz,
@@ -118,12 +144,31 @@ impl HardwareManager {
             nvidia_max_w,
             has_rapl_pl1: rapl_pl1_max_w.is_some(),
             rapl_pl1_max_w,
+            has_rapl_pl2: rapl_pl2_max_w.is_some(),
+            rapl_pl2_max_w,
             has_iw: command_exists("iw"),
             cpu_min_freq_khz,
             cpu_max_freq_khz,
-            has_charge_limit: has_charge_limit(),
+            has_charge_limit: has_charge_threshold || has_conservation,
+            charge_limit_conservation: has_conservation && !has_charge_threshold,
             has_intel_epb: has_intel_epb(),
             available_io_schedulers: find_io_schedulers(),
+            is_intel_cpu,
+            is_amd_cpu,
+            has_wifi_device: has_wifi_device(),
+            has_swappiness: Path::new("/proc/sys/vm/swappiness").exists(),
+            has_writeback: Path::new("/proc/sys/vm/dirty_writeback_centisecs").exists(),
+            has_cores_online: Path::new("/sys/devices/system/cpu/cpu1/online").exists(),
+            has_msr_undervolt,
+            has_nvidia_runtime_pm: nvidia_power_control_path().is_some(),
+            has_hwp_dynamic_boost: Path::new(
+                "/sys/devices/system/cpu/intel_pstate/hwp_dynamic_boost",
+            )
+            .is_file(),
+            has_intel_energy_efficiency: Path::new(
+                "/sys/devices/system/cpu/intel_pstate/energy_efficiency",
+            )
+            .is_file(),
         }
     }
 
@@ -191,6 +236,27 @@ fn read_trimmed(path: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Reads the CPU vendor string from /proc/cpuinfo ("GenuineIntel", "AuthenticAMD").
+pub fn detect_cpu_vendor() -> Option<String> {
+    let content = fs::read_to_string("/proc/cpuinfo").ok()?;
+    content.lines().find_map(|line| {
+        let rest = line.strip_prefix("vendor_id")?;
+        let value = rest.split_once(':')?.1.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    })
+}
+
+fn has_wifi_device() -> bool {
+    if let Ok(entries) = fs::read_dir("/sys/class/net") {
+        for entry in entries.flatten() {
+            if entry.path().join("wireless").exists() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn parse_whitespace_list(raw: &str) -> Vec<String> {
     raw.split_whitespace().map(|s| s.to_string()).collect()
 }
@@ -222,21 +288,51 @@ pub fn parse_cpu_range_count(raw: &str) -> Option<usize> {
     found.then_some(max_id + 1)
 }
 
+pub fn max_perf_pct_path() -> Option<&'static str> {
+    [
+        "/sys/devices/system/cpu/intel_pstate/max_perf_pct",
+        "/sys/devices/system/cpu/amd_pstate/max_perf_pct",
+    ]
+    .into_iter()
+    .find(|p| Path::new(p).exists())
+}
+
+pub fn min_perf_pct_path() -> Option<&'static str> {
+    [
+        "/sys/devices/system/cpu/intel_pstate/min_perf_pct",
+        "/sys/devices/system/cpu/amd_pstate/min_perf_pct",
+    ]
+    .into_iter()
+    .find(|p| Path::new(p).exists())
+}
+
 fn find_intel_gpu_freq_bounds() -> (Option<u32>, Option<u32>) {
     if let Ok(entries) = fs::read_dir("/sys/class/drm") {
         for entry in entries.flatten() {
             let p = entry.path();
-            let min_p = p.join("gt_RPn_freq_mhz");
-            let max_p = p.join("gt_RP0_freq_mhz");
-            if p.join("gt_max_freq_mhz").exists() && max_p.exists() {
-                let min_v = fs::read_to_string(&min_p)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u32>().ok());
-                let max_v = fs::read_to_string(&max_p)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<u32>().ok());
-                if max_v.is_some() {
-                    return (min_v, max_v);
+            let candidates = [
+                (
+                    p.join("gt_max_freq_mhz"),
+                    p.join("gt_RPn_freq_mhz"),
+                    p.join("gt_RP0_freq_mhz"),
+                ),
+                (
+                    p.join("gt/gt0/rps_max_freq_mhz"),
+                    p.join("gt/gt0/rps_RPn_freq_mhz"),
+                    p.join("gt/gt0/rps_RP0_freq_mhz"),
+                ),
+            ];
+            for (max_path, min_path, top_path) in candidates {
+                if max_path.exists() && top_path.exists() {
+                    let min_v = fs::read_to_string(&min_path)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u32>().ok());
+                    let max_v = fs::read_to_string(&top_path)
+                        .ok()
+                        .and_then(|s| s.trim().parse::<u32>().ok());
+                    if max_v.is_some() {
+                        return (min_v, max_v);
+                    }
                 }
             }
         }
@@ -266,32 +362,182 @@ fn find_nvidia_power_bounds() -> (Option<u32>, Option<u32>) {
     (None, None)
 }
 
-fn find_rapl_pl1_max_w() -> Option<u32> {
-    let entries = fs::read_dir("/sys/class/powercap").ok()?;
+fn push_powercap_entry(
+    path: PathBuf,
+    out: &mut Vec<(PathBuf, String)>,
+    seen: &mut std::collections::HashSet<PathBuf>,
+) {
+    if let Ok(name) = fs::read_to_string(path.join("name")) {
+        let name = name.trim().to_string();
+        if !name.is_empty() {
+            let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if seen.insert(key) {
+                out.push((path, name));
+            }
+        }
+    }
+}
+
+/// Returns `(dir, name)` for all powercap entries, including the nested
+/// `intel-rapl/intel-rapl:N` layout used by newer kernels.
+pub fn powercap_entries() -> Vec<(PathBuf, String)> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let Ok(entries) = fs::read_dir("/sys/class/powercap") else {
+        return out;
+    };
     for entry in entries.flatten() {
         let p = entry.path();
-        let name = fs::read_to_string(p.join("name")).ok()?.trim().to_lowercase();
-        if !name.starts_with("package") {
+        if p.join("name").exists() {
+            push_powercap_entry(p, &mut out, &mut seen);
+        } else if p.is_dir() {
+            if let Ok(sub) = fs::read_dir(&p) {
+                for s in sub.flatten() {
+                    let sp = s.path();
+                    if sp.join("name").exists() {
+                        push_powercap_entry(sp, &mut out, &mut seen);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn find_rapl_pl1_max_w() -> Option<u32> {
+    for (p, name) in powercap_entries() {
+        if !name.to_lowercase().starts_with("package") {
             continue;
         }
         let pl1 = p.join("constraint_0_power_limit_uw");
         let max_p = p.join("constraint_0_max_power_uw");
-        if pl1.exists() {
-            let max_uw = fs::read_to_string(&max_p)
-                .ok()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .or_else(|| {
-                    fs::read_to_string(&pl1)
-                        .ok()
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                })?;
-            let w = (max_uw / 1_000_000) as u32;
+        if !pl1.exists() {
+            continue;
+        }
+        let max_uw = fs::read_to_string(&max_p)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .or_else(|| {
+                fs::read_to_string(&pl1)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            });
+        if let Some(uw) = max_uw {
+            let w = (uw / 1_000_000) as u32;
             if w > 0 && w <= 500 {
                 return Some(w);
             }
         }
     }
     None
+}
+
+/// Current RAPL PL1 limit in watts, if available.
+pub fn current_rapl_pl1_w() -> Option<u32> {
+    for (p, name) in powercap_entries() {
+        if !name.to_lowercase().starts_with("package") {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(p.join("constraint_0_power_limit_uw")) {
+            if let Ok(uw) = raw.trim().parse::<u64>() {
+                return Some((uw / 1_000_000) as u32);
+            }
+        }
+    }
+    None
+}
+
+fn find_rapl_pl2_max_w() -> Option<u32> {
+    for (p, name) in powercap_entries() {
+        if !name.to_lowercase().starts_with("package") {
+            continue;
+        }
+        let pl2 = p.join("constraint_1_power_limit_uw");
+        if !pl2.exists() {
+            continue;
+        }
+        let read_uw = |path: PathBuf| -> Option<u64> {
+            fs::read_to_string(path)
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .filter(|&v| v > 0)
+        };
+        let max_w = if let Some(uw) = read_uw(p.join("constraint_1_max_power_uw")) {
+            (uw / 1_000_000) as u32
+        } else {
+            let pl1_w = read_uw(p.join("constraint_0_max_power_uw"))
+                .map(|uw| (uw / 1_000_000) as u32)
+                .unwrap_or(45);
+            pl1_w.saturating_mul(2).max(90)
+        };
+        if (5..=250).contains(&max_w) {
+            return Some(max_w);
+        }
+    }
+    None
+}
+
+/// Current RAPL PL2 (short-term burst) limit in watts, if available.
+pub fn current_rapl_pl2_w() -> Option<u32> {
+    for (p, name) in powercap_entries() {
+        if !name.to_lowercase().starts_with("package") {
+            continue;
+        }
+        if let Ok(raw) = fs::read_to_string(p.join("constraint_1_power_limit_uw")) {
+            if let Ok(uw) = raw.trim().parse::<u64>() {
+                return Some((uw / 1_000_000) as u32);
+            }
+        }
+    }
+    None
+}
+
+/// Parses the "Current Power Limit : 50.00 W" line from `nvidia-smi -q -d POWER`.
+fn parse_nvidia_detailed_power_limit(output: &str) -> Option<u32> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("Current Power Limit") else {
+            continue;
+        };
+        let (_, value) = rest.split_once(':')?;
+        let clean = value.trim().trim_end_matches('W').trim();
+        if let Ok(w) = clean.parse::<f64>() {
+            if w > 0.0 && w < 1000.0 {
+                return Some(w.round() as u32);
+            }
+        }
+    }
+    None
+}
+
+/// Current NVIDIA GPU power limit in watts, if `nvidia-smi` is available.
+/// Some drivers return `[N/A]` for `--query-gpu=power.limit`; fall back to
+/// parsing `nvidia-smi -q -d POWER` in that case.
+pub fn current_nvidia_power_limit_w() -> Option<u32> {
+    let out = Command::new("nvidia-smi")
+        .args(["--query-gpu=power.limit", "--format=csv,noheader,nounits"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    if let Some(w) = text
+        .lines()
+        .next()
+        .and_then(|line| line.trim().parse::<f64>().ok())
+        .map(|v| v.round() as u32)
+    {
+        return Some(w);
+    }
+    let detailed = Command::new("nvidia-smi")
+        .args(["-q", "-d", "POWER"])
+        .output()
+        .ok()?;
+    if !detailed.status.success() {
+        return None;
+    }
+    parse_nvidia_detailed_power_limit(&String::from_utf8_lossy(&detailed.stdout))
 }
 
 fn has_amd_gpu_dpm() -> bool {
@@ -303,14 +549,63 @@ fn has_amd_gpu_dpm() -> bool {
     false
 }
 
-fn has_charge_limit() -> bool {
-    if let Ok(entries) = fs::read_dir("/sys/class/power_supply") {
-        return entries.flatten().any(|e| {
-            e.file_name().to_string_lossy().starts_with("BAT")
-                && e.path().join("charge_control_end_threshold").exists()
+fn find_charge_control_end_threshold() -> Option<PathBuf> {
+    let entries = fs::read_dir("/sys/class/power_supply").ok()?;
+    entries.flatten().find_map(|e| {
+        if !e.file_name().to_string_lossy().starts_with("BAT") {
+            return None;
+        }
+        let path = e.path().join("charge_control_end_threshold");
+        path.exists().then_some(path)
+    })
+}
+
+fn find_conservation_mode() -> Option<PathBuf> {
+    if let Ok(entries) = fs::read_dir("/sys/bus/platform/drivers/ideapad_acpi") {
+        if let Some(path) = entries.flatten().find_map(|e| {
+            let p = e.path().join("conservation_mode");
+            p.exists().then_some(p)
+        }) {
+            return Some(path);
+        }
+    }
+    if let Ok(entries) = fs::read_dir("/sys/bus/platform/devices") {
+        return entries.flatten().find_map(|e| {
+            if !e.file_name().to_string_lossy().to_uppercase().contains("VPC2004") {
+                return None;
+            }
+            let p = e.path().join("conservation_mode");
+            p.exists().then_some(p)
         });
     }
-    false
+    None
+}
+
+/// Maps Lenovo IdeaPad `conservation_mode` (0/1) to an approximate charge cap.
+pub fn parse_conservation_limit(raw: &str) -> Option<u8> {
+    match raw.trim() {
+        "1" => Some(60),
+        "0" => Some(100),
+        _ => None,
+    }
+}
+
+/// Reads the currently active battery charge limit percentage from the first
+/// available backend (`charge_control_end_threshold`, then `conservation_mode`).
+pub fn current_battery_charge_limit() -> Option<u8> {
+    if let Some(path) = find_charge_control_end_threshold() {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            if let Ok(v) = raw.trim().parse::<u8>() {
+                return Some(v);
+            }
+        }
+    }
+    if let Some(path) = find_conservation_mode() {
+        if let Ok(raw) = fs::read_to_string(&path) {
+            return parse_conservation_limit(&raw);
+        }
+    }
+    None
 }
 
 fn has_intel_epb() -> bool {
@@ -342,6 +637,21 @@ fn find_io_schedulers() -> Vec<String> {
 }
 
 fn command_exists(name: &str) -> bool {
+    if name.contains('/') {
+        return Path::new(name).is_file();
+    }
+    for dir in [
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+        "/usr/local/sbin",
+        "/usr/sbin",
+        "/sbin",
+    ] {
+        if Path::new(dir).join(name).is_file() {
+            return true;
+        }
+    }
     Command::new("which")
         .arg(name)
         .stdout(std::process::Stdio::null())
@@ -349,6 +659,63 @@ fn command_exists(name: &str) -> bool {
         .status()
         .map(|s| s.success())
         .unwrap_or(false)
+}
+
+/// Resolves `iw` even when the desktop user's PATH omits /usr/sbin and /sbin.
+pub fn iw_binary() -> &'static str {
+    for path in [
+        "/usr/sbin/iw",
+        "/sbin/iw",
+        "/usr/bin/iw",
+        "/usr/local/sbin/iw",
+        "/usr/local/bin/iw",
+    ] {
+        if Path::new(path).is_file() {
+            return path;
+        }
+    }
+    "iw"
+}
+
+/// Finds the NVIDIA PCI device's runtime power-control file (`auto` = allow
+/// autosuspend, `on` = keep the dGPU awake).
+pub fn nvidia_power_control_path() -> Option<String> {
+    let entries = fs::read_dir("/sys/bus/pci/devices").ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(vendor) = fs::read_to_string(path.join("vendor")) else {
+            continue;
+        };
+        if vendor.trim() != "0x10de" {
+            continue;
+        }
+        let class = fs::read_to_string(path.join("class")).unwrap_or_default();
+        if !class.trim().starts_with("0x03") {
+            continue;
+        }
+        let ctrl = path.join("power/control");
+        if ctrl.is_file() {
+            return Some(ctrl.to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+pub fn read_nvidia_autosuspend() -> Option<bool> {
+    let path = nvidia_power_control_path()?;
+    let value = fs::read_to_string(path).ok()?;
+    Some(value.trim() == "auto")
+}
+
+pub fn intel_pstate_toggle_path(file: &str) -> Option<String> {
+    let path = format!("/sys/devices/system/cpu/intel_pstate/{}", file);
+    Path::new(&path).is_file().then_some(path)
+}
+
+pub fn read_intel_pstate_toggle(file: &str) -> Option<bool> {
+    let path = intel_pstate_toggle_path(file)?;
+    let value = fs::read_to_string(path).ok()?;
+    Some(value.trim() == "1")
 }
 
 fn detect_vm() -> bool {
@@ -397,5 +764,21 @@ mod tests {
         assert_eq!(parse_cpu_range_count("0"), Some(1));
         assert_eq!(parse_cpu_range_count("0-3,8-11"), Some(12));
         assert_eq!(parse_cpu_range_count(""), None);
+    }
+
+    #[test]
+    fn parses_conservation_mode_values() {
+        assert_eq!(parse_conservation_limit("1\n"), Some(60));
+        assert_eq!(parse_conservation_limit("0\n"), Some(100));
+        assert_eq!(parse_conservation_limit("2"), None);
+        assert_eq!(parse_conservation_limit(""), None);
+    }
+
+    #[test]
+    fn parses_nvidia_detailed_power_limit() {
+        let sample = "    GPU Power Readings\n        Current Power Limit               : 37.50 W\n        Min Power Limit                   : 1.00 W\n";
+        assert_eq!(parse_nvidia_detailed_power_limit(sample), Some(38));
+        assert_eq!(parse_nvidia_detailed_power_limit("Current Power Limit : N/A"), None);
+        assert_eq!(parse_nvidia_detailed_power_limit(""), None);
     }
 }

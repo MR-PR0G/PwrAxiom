@@ -5,7 +5,8 @@ use gtk4::{
     ScrolledWindow, Window,
 };
 use std::cell::RefCell;
-use std::time::Duration;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use crate::backend::{ApplyError, BackendManager, Profile};
 use crate::config;
@@ -14,9 +15,16 @@ use crate::ui::custom_setup;
 thread_local! {
     static ACTIVE_BUTTON: RefCell<Option<Button>> = const { RefCell::new(None) };
     static CUSTOM_INDICATOR: RefCell<Option<(Box, Label)>> = const { RefCell::new(None) };
+    static DOCK_BUTTONS: RefCell<Vec<(Profile, Button)>> = const { RefCell::new(Vec::new()) };
+    static DOCK_PARENT: RefCell<Option<Box>> = const { RefCell::new(None) };
 }
 
-fn open_info_dialog(parent_win: Option<&Window>, title: &str, text: &str) {
+fn open_info_dialog(
+    parent_win: Option<&Window>,
+    title: &str,
+    text: &str,
+    auto_close_secs: Option<u32>,
+) {
     let dialog = Window::builder()
         .title(title)
         .modal(true)
@@ -72,8 +80,48 @@ fn open_info_dialog(parent_win: Option<&Window>, title: &str, text: &str) {
     close_btn.set_halign(Align::Center);
     close_btn.connect_clicked(clone!(@weak dialog => move |_| dialog.close()));
 
+    let countdown_bar = ProgressBar::builder()
+        .css_classes(["countdown-bar"])
+        .hexpand(true)
+        .build();
+
     vbox.append(&lbl_title);
     vbox.append(&scroll_overlay);
+
+    if let Some(secs) = auto_close_secs {
+        let total = secs.max(1) as f64;
+        let started = Instant::now();
+        let closed = Rc::new(std::cell::Cell::new(false));
+        let closed_flag = closed.clone();
+        dialog.connect_close_request(move |_| {
+            closed_flag.set(true);
+            glib::Propagation::Proceed
+        });
+        close_btn.set_label(&format!("Close ({})", secs));
+        countdown_bar.set_fraction(1.0);
+        vbox.append(&countdown_bar);
+        glib::timeout_add_local(
+            Duration::from_millis(50),
+            clone!(
+                @weak dialog, @weak close_btn, @weak countdown_bar
+                => @default-return glib::ControlFlow::Break, move || {
+                    if closed.get() || !dialog.is_visible() {
+                        return glib::ControlFlow::Break;
+                    }
+                    let elapsed = started.elapsed().as_secs_f64();
+                    let remaining = (total - elapsed).max(0.0);
+                    countdown_bar.set_fraction((remaining / total).clamp(0.0, 1.0));
+                    close_btn.set_label(&format!("Close ({})", (remaining.ceil() as u32).max(1)));
+                    if remaining <= 0.0 {
+                        dialog.close();
+                        return glib::ControlFlow::Break;
+                    }
+                    glib::ControlFlow::Continue
+                }
+            ),
+        );
+    }
+
     vbox.append(&close_btn);
     dialog.set_child(Some(&vbox));
     dialog.present();
@@ -125,6 +173,7 @@ fn open_confirm_profile_dialog(
             root_win_opt.as_ref(),
             "Profile Active",
             "This mode is already selected. Choose another profile to change limits.",
+            None,
         );
         return;
     }
@@ -399,50 +448,101 @@ fn apply_profile_async(
     dialog.set_child(Some(&vbox));
     dialog.present();
 
+    enum ApplyEvent {
+        Progress {
+            done: usize,
+            total: usize,
+            label: String,
+        },
+        Done(Result<crate::backend::ApplyReport, ApplyError>),
+    }
+
+    let custom_cfg = BackendManager::global()
+        .lock()
+        .map(|m| m.custom_config())
+        .unwrap_or_default();
+
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let res = match BackendManager::global().lock() {
-            Ok(mut manager) => manager.apply_profile(target_enum, sudo_password.as_deref()),
-            Err(_) => Err(ApplyError::Failed(
-                "Failed to acquire backend lock.".to_string(),
-            )),
-        };
+        let hw = crate::backend::HardwareManager::new();
+        let tx_prog = tx.clone();
+        let res = crate::backend::profiles::ProfileRegistry::apply_with_progress(
+            target_enum,
+            &hw,
+            &custom_cfg,
+            sudo_password.as_deref(),
+            |done, total, label| {
+                let _ = tx_prog.send(ApplyEvent::Progress {
+                    done,
+                    total,
+                    label: label.to_string(),
+                });
+            },
+        );
         drop(sudo_password);
-        let _ = tx.send(res);
+        let _ = tx.send(ApplyEvent::Done(res));
     });
 
     let profile_owned = profile_name.to_string();
     glib::timeout_add_local(
-        Duration::from_millis(120),
-        clone!(@weak dialog, @weak progress_bar, @weak parent_box, @strong target_btn, @strong root_win_weak => @default-return glib::ControlFlow::Break, move || {
-            match rx.try_recv() {
-                Ok(Ok(report)) => {
-                    mark_profile_active(&target_btn, target_enum);
-                    dialog.close();
-                    let parent = root_win_weak.as_ref().and_then(|w| w.upgrade());
-                    open_info_dialog(parent.as_ref(), "Profile Applied", &report.summary());
-                    glib::ControlFlow::Break
-                }
-                Ok(Err(ApplyError::NeedsSudoPassword(reason))) => {
-                    dialog.close();
-                    open_sudo_fallback_dialog(&parent_box, &target_btn, &profile_owned, target_enum, &reason);
-                    glib::ControlFlow::Break
-                }
-                Ok(Err(ApplyError::Failed(err_msg))) => {
-                    dialog.close();
-                    let parent = root_win_weak.as_ref().and_then(|w| w.upgrade());
-                    open_info_dialog(parent.as_ref(), "Execution Error", &err_msg);
-                    glib::ControlFlow::Break
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    progress_bar.pulse();
-                    glib::ControlFlow::Continue
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    dialog.close();
-                    let parent = root_win_weak.as_ref().and_then(|w| w.upgrade());
-                    open_info_dialog(parent.as_ref(), "Execution Error", "Background worker terminated unexpectedly.");
-                    glib::ControlFlow::Break
+        Duration::from_millis(80),
+        clone!(@weak dialog, @weak progress_bar, @weak sub_lbl, @weak parent_box, @strong target_btn, @strong root_win_weak => @default-return glib::ControlFlow::Break, move || {
+            loop {
+                match rx.try_recv() {
+                    Ok(ApplyEvent::Progress { done, total, label }) => {
+                        if total > 0 && done > 0 {
+                            progress_bar.set_fraction((done as f64 / total as f64).clamp(0.0, 1.0));
+                            sub_lbl.set_label(&format!("{}/{} • {}", done, total, label));
+                        } else {
+                            progress_bar.pulse();
+                            sub_lbl.set_label(&label);
+                        }
+                    }
+                    Ok(ApplyEvent::Done(Ok(report))) => {
+                        if let Ok(mut mgr) = BackendManager::global().lock() {
+                            mgr.record_applied_profile(target_enum);
+                        }
+                        mark_profile_active(&target_btn, target_enum);
+                        dialog.close();
+                        let parent = root_win_weak.as_ref().and_then(|w| w.upgrade());
+                        open_info_dialog(
+                            parent.as_ref(),
+                            "Profile Applied",
+                            &report.summary(),
+                            Some(5),
+                        );
+                        return glib::ControlFlow::Break;
+                    }
+                    Ok(ApplyEvent::Done(Err(ApplyError::NeedsSudoPassword(reason)))) => {
+                        dialog.close();
+                        open_sudo_fallback_dialog(&parent_box, &target_btn, &profile_owned, target_enum, &reason);
+                        return glib::ControlFlow::Break;
+                    }
+                    Ok(ApplyEvent::Done(Err(ApplyError::Failed(err_msg)))) => {
+                        dialog.close();
+                        let parent = root_win_weak.as_ref().and_then(|w| w.upgrade());
+                        open_info_dialog(parent.as_ref(), "Execution Error", &err_msg, None);
+                        return glib::ControlFlow::Break;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        if progress_bar.fraction() == 0.0 {
+                            progress_bar.pulse();
+                        }
+                        return glib::ControlFlow::Continue;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        dialog.close();
+                        let msg = "Background worker terminated unexpectedly while applying the profile.";
+                        crate::backend::error_log::record("Apply", msg);
+                        let parent = root_win_weak.as_ref().and_then(|w| w.upgrade());
+                        open_info_dialog(
+                            parent.as_ref(),
+                            "Execution Error",
+                            msg,
+                            None,
+                        );
+                        return glib::ControlFlow::Break;
+                    }
                 }
             }
         }),
@@ -463,7 +563,7 @@ fn profile_meta(profile: Profile) -> (&'static str, &'static str) {
     match profile {
         Profile::UltraSave => (
             "Ultra Save",
-            "Aggressive laptop battery saver: caps CPU to 45%, disables Turbo Boost, throttles iGPU safely, and activates deep power saving across buses.",
+            "Aggressive laptop battery saver: safely offlines half of CPU cores (keeping cpu0 alive), caps CPU to 45%, disables Turbo Boost, throttles iGPU safely, and activates deep power saving across buses.",
         ),
         Profile::Save => (
             "Save",
@@ -484,12 +584,30 @@ fn profile_meta(profile: Profile) -> (&'static str, &'static str) {
     }
 }
 
+/// Opens the profile confirmation dialog for a profile picked from the tray menu.
+pub fn tray_select_profile(profile: Profile) {
+    let Some(parent) = DOCK_PARENT.with(|cell| cell.borrow().clone()) else {
+        return;
+    };
+    let btn = DOCK_BUTTONS.with(|cell| {
+        cell.borrow()
+            .iter()
+            .find(|(p, _)| *p == profile)
+            .map(|(_, btn)| btn.clone())
+    });
+    let Some(btn) = btn else {
+        return;
+    };
+    let (title, desc) = profile_meta(profile);
+    open_confirm_profile_dialog(&parent, &btn, title, desc, profile);
+}
+
 pub fn create() -> Box {
-    let main_vbox = Box::new(Orientation::Vertical, 12);
+    let main_vbox = Box::new(Orientation::Vertical, 6);
     main_vbox.set_halign(Align::Fill);
     main_vbox.set_hexpand(true);
     main_vbox.set_vexpand(true);
-    main_vbox.set_margin_top(4);
+    main_vbox.set_margin_top(0);
 
     // ---- 1. Unified 3D Tactile 4-Mode Dock with Magnetic Hover ----
     let dock = Box::new(Orientation::Horizontal, 14);
@@ -526,6 +644,17 @@ pub fn create() -> Box {
         (btn_balanced.clone(), Profile::Balanced),
         (btn_perf.clone(), Profile::Performance),
     ];
+
+    DOCK_PARENT.with(|cell| {
+        *cell.borrow_mut() = Some(main_vbox.clone());
+    });
+    DOCK_BUTTONS.with(|cell| {
+        let mut list = cell.borrow_mut();
+        list.clear();
+        for (btn, profile) in &dock_btns {
+            list.push((*profile, btn.clone()));
+        }
+    });
 
     for (btn, profile) in &dock_btns {
         let (title, desc) = profile_meta(*profile);
