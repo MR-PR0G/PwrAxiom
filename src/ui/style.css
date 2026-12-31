@@ -3,7 +3,7 @@
 @define-color secondary_color rgba(255, 170, 0, 0.24);
 
 window {
-    background-color: #050608;
+    background-color: #030405;
     color: #f1f5f9;
 }
 
@@ -19,7 +19,7 @@ window.light-theme.settings-win {
 
 /* ================= UI COMPONENTS ================= */
 .glass-monitor {
-    background-color: #090c11;
+    background-color: #07090d;
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 20px;
     padding: 12px 14px;
@@ -35,7 +35,7 @@ window.light-theme .custom-inline-panel {
 }
 
 .cpu-box {
-    background-color: #0e1219;
+    background-color: #0b0e13;
     border: 1px solid rgba(255, 255, 255, 0.07);
     border-radius: 14px;
     padding: 10px 12px;
@@ -138,7 +138,7 @@ window.light-theme .mode-btn-active {
 }
 
 .scroll-fade-bottom {
-    background-image: linear-gradient(180deg, rgba(9, 12, 17, 0) 0%, #090c11 100%);
+    background-image: linear-gradient(180deg, rgba(7, 9, 13, 0) 0%, #07090d 100%);
 }
 
 window.light-theme .scroll-fade-bottom {
@@ -169,7 +169,7 @@ window.light-theme .scroll-fade-bottom {
 }
 
 .power-battery-card {
-    background-color: #0e1219;
+    background-color: #0b0e13;
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 12px;
     padding: 8px 12px;
@@ -291,7 +291,7 @@ window.light-theme .power-battery-card {
 }
 
 .gpu-container {
-    background-color: #0e1219;
+    background-color: #0b0e13;
     border: 1px solid rgba(255, 255, 255, 0.07);
     border-radius: 14px;
     padding: 8px;
@@ -432,7 +432,7 @@ window.light-theme .power-battery-card {
 
 /* ================= MINIMAL FAST 4-MODE DOCK (ZERO-LAG NATIVE CSS) ================= */
 .mode-dock {
-    background-color: #090c11;
+    background-color: #07090d;
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 16px;
     padding: 7px;
@@ -441,7 +441,7 @@ window.light-theme .power-battery-card {
 
 .mode-btn {
     min-height: 40px;
-    background: linear-gradient(180deg, #1b202d 0%, #131720 100%);
+    background: linear-gradient(180deg, #171b25 0%, #10131a 100%);
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-top-color: rgba(255, 255, 255, 0.14);
     border-radius: 11px;
@@ -454,14 +454,14 @@ window.light-theme .power-battery-card {
 }
 
 .mode-btn:hover {
-    background: linear-gradient(180deg, #242b3b 0%, #1a202d 100%);
+    background: linear-gradient(180deg, #1e2431 0%, #161a24 100%);
     color: #ffffff;
     border-color: @primary_color;
     box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45), 0 0 10px @secondary_color;
 }
 
 .mode-btn:active {
-    background: #10131b;
+    background: #0d1016;
     box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.55);
 }
 
@@ -478,7 +478,7 @@ window.light-theme .power-battery-card {
 }
 
 .custom-inline-panel {
-    background-color: #090c11;
+    background-color: #07090d;
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 16px;
     padding: 3px 8px;
@@ -486,7 +486,7 @@ window.light-theme .power-battery-card {
 }
 
 .custom-col-card {
-    background-color: #0e1219;
+    background-color: #0b0e13;
     border: 1px solid rgba(255, 255, 255, 0.06);
     border-radius: 12px;
     padding: 8px 12px;
@@ -593,17 +593,17 @@ window.light-theme .power-battery-card {
     border: 1px solid rgba(255, 255, 255, 0.08);
     border-radius: 12px;
     padding: 12px 14px;
-    background-color: #151923;
+    background-color: #11141a;
 }
 
 .settings-win {
-    background-color: #0b0e14;
+    background-color: #090b10;
     border: 1px solid rgba(255, 255, 255, 0.10);
 }
 
 /* ================= SETTINGS & DIALOGS ================= */
 .settings-panel-box {
-    background-color: rgba(15,15,15,0.96);
+    background-color: rgba(11,12,14,0.96);
     border: 1px solid @secondary_color;
     border-radius: 24px;
     box-shadow: 0 15px 40px rgba(0,0,0,0.7);
@@ -615,7 +615,7 @@ window.light-theme .power-battery-card {
     min-height: 38px;
     margin-top: 10px;
     background-image: none;
-    background-color: rgba(25, 25, 25, 0.85);
+    background-color: rgba(19, 20, 22, 0.88);
     box-shadow: 0 4px 14px rgba(0,0,0,0.4);
     border: 1px solid @secondary_color;
     transition: border-color 0.2s ease, box-shadow 0.2s ease;
@@ -665,7 +665,7 @@ window.light-theme .power-battery-card {
 }
 
 .auth-win {
-    background-color: #0c0e12;
+    background-color: #0a0b0f;
     border: 1px solid @secondary_color;
     border-radius: 24px;
 }
