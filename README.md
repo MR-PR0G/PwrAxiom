@@ -4,7 +4,7 @@
 
 **Power Axiom** unifies CPU frequency & core parking, Intel/AMD power limits, NVIDIA wattage caps, GPU telemetry, battery thresholds, memory reclaim, and automatic per-app performance switching into one sleek, fast, **Rust + GTK4** control center.
 
-![Version](https://img.shields.io/badge/Version-0.5.1-ffaa00.svg)
+![Version](https://img.shields.io/badge/Version-0.5.2-ffaa00.svg)
 ![Platform](https://img.shields.io/badge/Platform-Linux-lightgrey.svg)
 ![GTK](https://img.shields.io/badge/GUI-GTK4-green.svg)
 ![Rust](https://img.shields.io/badge/Language-Rust-orange.svg)
@@ -16,7 +16,18 @@
 
 ---
 
-## ✨ What's New in v0.5.1
+## ✨ What's New
+
+### v0.5.2
+
+- **⚡ One-line install without git** — `curl -fsSL https://raw.githubusercontent.com/MR-PR0G/PwrAxiom/main/install.sh | sudo bash` resolves the latest GitHub release, downloads the archive, verifies its SHA-256 checksum, extracts it and runs the installer. Only `curl` or `wget` is needed — no `git`, no manual clone.
+- **🧹 Clean interactive uninstaller** — `sudo ./installer.sh --uninstall` opens a checklist so you can choose exactly what to remove: application files, services & suspend hooks, system state, user config/history and logs. Also supports `--yes` (keep user config), `--all` (remove everything including `~/.config/pwraxiom`) and `--dry-run` (preview only). The one-line bootstrap forwards `--uninstall` too:
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/MR-PR0G/PwrAxiom/main/install.sh | sudo bash -s -- --uninstall
+  ```
+- **🧽 Thorough cleanup** — uninstaller stops running processes and services, removes the binary, helper, Polkit policy, udev/MSR configs, icon, desktop entry, systemd/elogind/OpenRC hooks, `/var/lib/pwraxiom`, reapply log and optionally `~/.config/pwraxiom`; refreshes udev/desktop/icon caches. Dependency packages are left untouched to avoid breaking other apps.
+
+### v0.5.1
 
 - **🛡️ Axiom Guardian** — the background daemon has a sharper identity and a smarter job: AC/Battery switching, per-app boost, CPU/RAM/GPU watchdog and thermal care in one lightweight headless service.
 - **📈 Recent High-Usage Apps** — Settings now shows a day-grouped history of CPU/RAM/GPU alerts and periodic top-3 snapshots (7 days, up to 200 entries, deduplicated, stored atomically). Every live entry has **Stop** (SIGTERM) and **Force Kill** (SIGKILL) buttons that verify the PID still belongs to the recorded app before sending a signal.
@@ -87,12 +98,39 @@ Configure **Battery Threshold** and **Per-App Boost** rules inside **Settings �
 
 ## 📥 Quick Installation
 
+### ⚡ One-line install (no git required)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/MR-PR0G/PwrAxiom/main/install.sh | sudo bash
+```
+
+The bootstrap script downloads the latest GitHub release archive, verifies its SHA-256 checksum, extracts it and runs `installer.sh`. It only needs `curl` or `wget` — `git` is not required.
+
+### 📦 From source (git)
+
 ```bash
 git clone https://github.com/MR-PR0G/PwrAxiom.git
 cd PwrAxiom
 chmod +x installer.sh
 sudo ./installer.sh
 ```
+
+### 🧹 Uninstall
+
+```bash
+sudo ./installer.sh --uninstall          # interactive checklist: choose exactly what to remove
+sudo ./installer.sh --uninstall --yes    # remove system files, services, state & logs; keep user config
+sudo ./installer.sh --uninstall --all    # remove everything, including ~/.config/pwraxiom
+./installer.sh --uninstall --dry-run     # preview actions without changing anything
+```
+
+You can also uninstall from the one-line bootstrap without cloning:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/MR-PR0G/PwrAxiom/main/install.sh | sudo bash -s -- --uninstall
+```
+
+The uninstaller stops running processes and services, removes the binary, helper, Polkit policy, udev/MSR configs, icon, desktop entry, systemd/elogind/OpenRC hooks, `/var/lib/pwraxiom`, the reapply log, and optionally `~/.config/pwraxiom` (settings, presets, baseline, errors and usage history). It refreshes udev/desktop/icon caches. System packages installed as dependencies are left untouched, and already-applied CPU/GPU settings can be reverted from Settings baseline restore before uninstalling.
 
 ---
 

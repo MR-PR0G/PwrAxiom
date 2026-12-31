@@ -49,7 +49,7 @@ fn print_cli_status() -> ExitCode {
     let online = std::fs::read_to_string("/sys/devices/system/cpu/online")
         .unwrap_or_else(|_| "N/A".to_string());
 
-    println!("Power Axiom v0.5.1");
+    println!("Power Axiom v0.5.2");
     println!("  Profile  : {:?}", profile);
     println!(
         "  CPU      : {} ({} cores, online: {})",
@@ -354,7 +354,7 @@ fn run_reapply() -> ExitCode {
 }
 
 fn print_help() {
-    println!("Power Axiom v0.5.1 — Linux Power Management & Monitoring");
+    println!("Power Axiom v0.5.2 — Linux Power Management & Monitoring");
     println!();
     println!("Usage:");
     println!("  pwraxiom                    Launch the GTK4 graphical interface");

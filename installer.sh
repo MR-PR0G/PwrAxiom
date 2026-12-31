@@ -9,13 +9,333 @@ BLUE='\033[0;34m'
 NC='\033[0m'
 BOLD='\033[1m'
 
-echo -e "${BLUE}${BOLD}=========================================${NC}"
-echo -e "${BLUE}${BOLD}       Power Axiom Installer v0.5.1      ${NC}"
-echo -e "${BLUE}${BOLD}=========================================${NC}"
+VERSION="0.5.2"
 
-if [ "$EUID" -ne 0 ]; then
-    echo -e "${RED}Error: Please run the installer as root (sudo ./installer.sh).${NC}"
+usage() {
+    cat <<EOF
+Power Axiom installer/uninstaller v${VERSION}
+
+Usage:
+  sudo ./installer.sh                    Install or update Power Axiom
+  sudo ./installer.sh --uninstall        Interactively choose what to remove
+  sudo ./installer.sh --uninstall --yes  Remove installed system files/state/logs, keep user config
+  sudo ./installer.sh --uninstall --all  Remove everything, including ~/.config/pwraxiom
+  ./installer.sh --uninstall --dry-run   Preview uninstall actions without changing anything
+  ./installer.sh --help                  Show this help
+
+Uninstall options:
+  --uninstall       Enter uninstall mode
+  --yes, -y         Skip the interactive menu/confirmation (keeps user config)
+  --all             Remove user config/history as well (implies --yes)
+  --dry-run         Print what would be removed; no changes are made
+
+System packages installed as dependencies are never removed automatically.
+EOF
+}
+
+MODE="install"
+ASSUME_YES=0
+REMOVE_ALL=0
+DRY_RUN=0
+for arg in "$@"; do
+    case "$arg" in
+        --uninstall|uninstall|--remove|remove)
+            MODE="uninstall"
+            ;;
+        --yes|-y)
+            ASSUME_YES=1
+            ;;
+        --all)
+            REMOVE_ALL=1
+            ASSUME_YES=1
+            ;;
+        --dry-run)
+            DRY_RUN=1
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            echo -e "${RED}Unknown option: $arg${NC}"
+            echo
+            usage
+            exit 1
+            ;;
+    esac
+done
+
+if [ "$MODE" = "uninstall" ]; then
+    echo -e "${BLUE}${BOLD}=========================================${NC}"
+    echo -e "${BLUE}${BOLD}      Power Axiom Uninstaller v0.5.2     ${NC}"
+    echo -e "${BLUE}${BOLD}=========================================${NC}"
+else
+    echo -e "${BLUE}${BOLD}=========================================${NC}"
+    echo -e "${BLUE}${BOLD}       Power Axiom Installer v0.5.2      ${NC}"
+    echo -e "${BLUE}${BOLD}=========================================${NC}"
+fi
+
+if [ "$EUID" -ne 0 ] && [ "$DRY_RUN" -eq 0 ]; then
+    if [ "$MODE" = "uninstall" ]; then
+        echo -e "${RED}Error: Please run the uninstaller as root (sudo ./installer.sh --uninstall).${NC}"
+    else
+        echo -e "${RED}Error: Please run the installer as root (sudo ./installer.sh).${NC}"
+    fi
     exit 1
+fi
+
+run_uninstall() {
+    local target_user="${SUDO_USER:-}"
+    local target_home=""
+    if [ -n "$target_user" ] && [ "$target_user" != "root" ]; then
+        target_home="$(getent passwd "$target_user" 2>/dev/null | cut -d: -f6 || true)"
+    fi
+    if [ -z "$target_home" ] || [ ! -d "$target_home" ]; then
+        if [ -n "${HOME:-}" ] && [ -d "${HOME:-}" ]; then
+            target_home="$HOME"
+        else
+            target_home="/root"
+        fi
+    fi
+    local user_config_dir="${target_home%/}/.config/pwraxiom"
+    local state_dir="/var/lib/pwraxiom"
+    local reapply_log="/var/log/pwraxiom-reapply.log"
+
+    local app_files=(
+        "/usr/local/bin/pwraxiom"
+        "/usr/local/bin/pwraxiom-core"
+        "/usr/local/bin/pwraxiom-helper"
+        "/usr/share/polkit-1/actions/com.pwraxiom.policy"
+        "/etc/udev/rules.d/99-pwraxiom.rules"
+        "/etc/modules-load.d/pwraxiom-msr.conf"
+        "/etc/modprobe.d/pwraxiom-msr.conf"
+        "/usr/share/applications/pwraxiom.desktop"
+        "/usr/share/icons/hicolor/256x256/apps/pwraxiom.png"
+    )
+    local service_files=(
+        "/usr/lib/systemd/user/pwraxiom-daemon.service"
+        "/usr/lib/systemd/system/pwraxiom-reapply.service"
+        "/lib/systemd/system/pwraxiom-reapply.service"
+        "/usr/lib/systemd/system-sleep/99-pwraxiom"
+        "/lib/systemd/system-sleep/99-pwraxiom"
+        "/etc/elogind/system-sleep/99-pwraxiom"
+        "/etc/local.d/pwraxiom-reapply.start"
+    )
+
+    local sel_app=1
+    local sel_services=1
+    local sel_state=1
+    local sel_log=1
+    local sel_user=0
+    if [ "$REMOVE_ALL" -eq 1 ]; then
+        sel_user=1
+    fi
+
+    print_uninstall_menu() {
+        local m1="[ ]" m2="[ ]" m3="[ ]" m4="[ ]" m5="[ ]"
+        [ "$sel_app" -eq 1 ] && m1="[x]"
+        [ "$sel_services" -eq 1 ] && m2="[x]"
+        [ "$sel_state" -eq 1 ] && m3="[x]"
+        [ "$sel_user" -eq 1 ] && m4="[x]"
+        [ "$sel_log" -eq 1 ] && m5="[x]"
+        echo -e "  ${BOLD}1)${NC} $m1 Application files (binary, helper, Polkit policy, udev/MSR config, icon, desktop entry)"
+        echo -e "  ${BOLD}2)${NC} $m2 Services & suspend/resume hooks (daemon, boot reapply, sleep hook, OpenRC)"
+        echo -e "  ${BOLD}3)${NC} $m3 System state ($state_dir)"
+        echo -e "  ${BOLD}4)${NC} $m4 User config & history ($user_config_dir)"
+        echo -e "  ${BOLD}5)${NC} $m5 Reapply log ($reapply_log)"
+    }
+
+    if [ "$ASSUME_YES" -eq 0 ]; then
+        if [ ! -t 0 ]; then
+            echo -e "${RED}Error: --uninstall needs an interactive terminal, or pass --yes/--all.${NC}"
+            return 1
+        fi
+        echo -e "${BLUE}Select what to remove. Toggle numbers (e.g. 4 or 1 4), Enter to continue, 'all' for everything, 'q' to cancel.${NC}"
+        while true; do
+            echo
+            print_uninstall_menu
+            local choice=""
+            read -r -p "Toggle: " choice || choice=""
+            case "$choice" in
+                "")
+                    break
+                    ;;
+                q|Q|quit|cancel)
+                    echo -e "${YELLOW}Uninstall cancelled.${NC}"
+                    return 0
+                    ;;
+                all|ALL|a|A)
+                    sel_app=1
+                    sel_services=1
+                    sel_state=1
+                    sel_user=1
+                    sel_log=1
+                    ;;
+                *)
+                    local n
+                    for n in $choice; do
+                        case "$n" in
+                            1) sel_app=$((1 - sel_app)) ;;
+                            2) sel_services=$((1 - sel_services)) ;;
+                            3) sel_state=$((1 - sel_state)) ;;
+                            4) sel_user=$((1 - sel_user)) ;;
+                            5) sel_log=$((1 - sel_log)) ;;
+                            *) echo -e "${YELLOW}Ignoring unknown choice '$n'.${NC}" ;;
+                        esac
+                    done
+                    ;;
+            esac
+        done
+        if [ "$sel_app" -eq 0 ] && [ "$sel_services" -eq 0 ] && [ "$sel_state" -eq 0 ] && [ "$sel_user" -eq 0 ] && [ "$sel_log" -eq 0 ]; then
+            echo -e "${YELLOW}Nothing selected. Uninstall cancelled.${NC}"
+            return 0
+        fi
+        echo
+        echo -e "${BOLD}Selected for removal:${NC}"
+        print_uninstall_menu
+        local confirm=""
+        read -r -p "Proceed with uninstall? [y/N]: " confirm || confirm=""
+        case "$confirm" in
+            y|Y|yes|YES) ;;
+            *)
+                echo -e "${YELLOW}Uninstall cancelled.${NC}"
+                return 0
+                ;;
+        esac
+    fi
+
+    remove_file() {
+        local path="$1"
+        if [ -e "$path" ] || [ -L "$path" ]; then
+            if [ "$DRY_RUN" -eq 1 ]; then
+                echo "  [dry-run] remove file $path"
+            else
+                rm -f -- "$path" && echo "  removed $path"
+            fi
+        fi
+    }
+
+    remove_dir() {
+        local dir="$1"
+        if [ -z "$dir" ] || [ "$dir" = "/" ]; then
+            echo -e "${RED}Refusing to remove unsafe path '$dir'${NC}"
+            return 1
+        fi
+        if [ -d "$dir" ]; then
+            if [ "$DRY_RUN" -eq 1 ]; then
+                echo "  [dry-run] remove directory $dir"
+            else
+                rm -rf -- "$dir" && echo "  removed directory $dir"
+            fi
+        fi
+    }
+
+    if [ "$sel_app" -eq 1 ] || [ "$sel_services" -eq 1 ]; then
+        echo -e "${BLUE}Stopping running Power Axiom processes...${NC}"
+        if [ "$DRY_RUN" -eq 1 ]; then
+            echo "  [dry-run] pkill -9 -x pwraxiom|power_axiom|pwraxiom-core"
+        else
+            pkill -9 -x "pwraxiom|power_axiom|pwraxiom-core" 2>/dev/null || true
+        fi
+    fi
+
+    if [ "$sel_services" -eq 1 ]; then
+        echo -e "${BLUE}Removing services and suspend/resume hooks...${NC}"
+        if command -v systemctl >/dev/null 2>&1; then
+            if [ -d /run/systemd/system ]; then
+                if [ "$DRY_RUN" -eq 1 ]; then
+                    echo "  [dry-run] systemctl disable --now pwraxiom-reapply.service"
+                else
+                    systemctl disable --now pwraxiom-reapply.service >/dev/null 2>&1 || true
+                fi
+            fi
+            if [ -n "$target_user" ] && [ "$target_user" != "root" ]; then
+                if [ "$DRY_RUN" -eq 1 ]; then
+                    echo "  [dry-run] systemctl --user disable --now pwraxiom-daemon.service (as $target_user)"
+                else
+                    su - "$target_user" -c "systemctl --user disable --now pwraxiom-daemon.service" >/dev/null 2>&1 || true
+                fi
+            fi
+        fi
+        local f
+        for f in "${service_files[@]}"; do
+            remove_file "$f"
+        done
+        remove_file "/etc/systemd/system/multi-user.target.wants/pwraxiom-reapply.service"
+        remove_file "${target_home%/}/.config/systemd/user/default.target.wants/pwraxiom-daemon.service"
+        if command -v systemctl >/dev/null 2>&1; then
+            if [ "$DRY_RUN" -eq 1 ]; then
+                echo "  [dry-run] systemctl daemon-reload"
+            else
+                systemctl daemon-reload >/dev/null 2>&1 || true
+            fi
+            if [ -n "$target_user" ] && [ "$target_user" != "root" ]; then
+                if [ "$DRY_RUN" -eq 1 ]; then
+                    echo "  [dry-run] systemctl --user daemon-reload (as $target_user)"
+                else
+                    su - "$target_user" -c "systemctl --user daemon-reload" >/dev/null 2>&1 || true
+                fi
+            fi
+        fi
+    fi
+
+    if [ "$sel_app" -eq 1 ]; then
+        echo -e "${BLUE}Removing application files...${NC}"
+        local f
+        for f in "${app_files[@]}"; do
+            remove_file "$f"
+        done
+        if [ "$DRY_RUN" -eq 1 ]; then
+            echo "  [dry-run] udevadm control --reload-rules; update desktop database and icon cache"
+        else
+            if command -v udevadm >/dev/null 2>&1; then
+                udevadm control --reload-rules >/dev/null 2>&1 || true
+            fi
+            if command -v update-desktop-database >/dev/null 2>&1; then
+                update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+            fi
+            if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+                gtk-update-icon-cache -f -t /usr/share/icons/hicolor >/dev/null 2>&1 || true
+            fi
+        fi
+    fi
+
+    if [ "$sel_state" -eq 1 ]; then
+        echo -e "${BLUE}Removing system state...${NC}"
+        remove_dir "$state_dir"
+    fi
+
+    if [ "$sel_log" -eq 1 ]; then
+        echo -e "${BLUE}Removing reapply log...${NC}"
+        remove_file "$reapply_log"
+    fi
+
+    if [ "$sel_user" -eq 1 ]; then
+        echo -e "${BLUE}Removing user config and history...${NC}"
+        if [ "${user_config_dir##*/}" = "pwraxiom" ] && [ "${user_config_dir%/*}" != "$user_config_dir" ]; then
+            remove_dir "$user_config_dir"
+        else
+            echo -e "${YELLOW}Refusing to remove unexpected user config path '$user_config_dir'${NC}"
+        fi
+    fi
+
+    echo
+    if [ "$DRY_RUN" -eq 1 ]; then
+        echo -e "${YELLOW}Dry run complete. No files were changed.${NC}"
+    else
+        echo -e "${GREEN}${BOLD}Power Axiom uninstalled.${NC}"
+        echo -e "${YELLOW}Note: system packages installed as dependencies were left untouched.${NC}"
+        echo -e "${YELLOW}Note: already-applied sysfs/CPU/GPU settings are not reverted; restore the baseline from Settings before uninstalling if you want to revert them.${NC}"
+        echo -e "${YELLOW}Note: the msr kernel module may remain loaded until reboot.${NC}"
+        if [ "$sel_user" -eq 0 ] && [ -d "$user_config_dir" ]; then
+            echo -e "${YELLOW}User config kept at $user_config_dir (use --all or option 4 to remove it).${NC}"
+        fi
+    fi
+}
+
+if [ "$MODE" = "uninstall" ]; then
+    run_uninstall
+    exit 0
 fi
 
 BINARY_SRC="./power_axiom"
