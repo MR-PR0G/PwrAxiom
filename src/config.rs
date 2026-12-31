@@ -385,14 +385,43 @@ pub fn default_presets() -> Vec<SavedPreset> {
     ]
 }
 
-pub fn load_presets() -> Vec<SavedPreset> {
-    let path = config_dir().join(PRESETS_FILE);
-    if let Ok(content) = fs::read_to_string(&path) {
-        if let Ok(list) = serde_json::from_str::<Vec<SavedPreset>>(&content) {
-            return list;
+fn merge_builtin_presets(
+    mut existing: Vec<SavedPreset>,
+    defaults: Vec<SavedPreset>,
+) -> (Vec<SavedPreset>, bool) {
+    let has_any_builtin = existing.iter().any(|p| {
+        defaults
+            .iter()
+            .any(|d| d.name.eq_ignore_ascii_case(&p.name))
+    });
+    if has_any_builtin {
+        return (existing, false);
+    }
+    let mut changed = false;
+    for preset in defaults {
+        if !existing
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(&preset.name))
+        {
+            existing.push(preset);
+            changed = true;
         }
     }
+    (existing, changed)
+}
+
+pub fn load_presets() -> Vec<SavedPreset> {
+    let path = config_dir().join(PRESETS_FILE);
     let defaults = default_presets();
+    if let Ok(content) = fs::read_to_string(&path) {
+        if let Ok(list) = serde_json::from_str::<Vec<SavedPreset>>(&content) {
+            let (merged, changed) = merge_builtin_presets(list, defaults);
+            if changed {
+                save_presets(&merged);
+            }
+            return merged;
+        }
+    }
     save_presets(&defaults);
     defaults
 }
@@ -500,6 +529,57 @@ mod tests {
         assert_eq!(parsed.guardian_ram_pct, 45);
         assert_eq!(parsed.guardian_gpu_pct, 65);
         assert_eq!(parsed.guardian_temp_c, 82);
+    }
+
+    #[test]
+    fn builtin_presets_cover_modern_controls() {
+        let defaults = default_presets();
+        let names: Vec<&str> = defaults.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["Silent Coding", "Gaming", "Long Travel"]);
+        assert_eq!(defaults[0].config.hwp_dynamic_boost, Some(false));
+        assert_eq!(defaults[0].config.intel_energy_efficiency, Some(true));
+        assert_eq!(defaults[1].config.hwp_dynamic_boost, Some(true));
+        assert_eq!(defaults[1].config.intel_energy_efficiency, Some(false));
+        assert!(!defaults[0].config.turbo_enabled);
+        assert!(!defaults[2].config.turbo_enabled);
+        assert!(defaults[1].config.turbo_enabled);
+    }
+
+    #[test]
+    fn merge_presets_preserves_user_and_adds_examples() {
+        let existing = vec![SavedPreset {
+            name: "T".to_string(),
+            config: CustomConfig::default(),
+        }];
+        let (merged, changed) = merge_builtin_presets(existing, default_presets());
+        assert!(changed);
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged[0].name, "T");
+        assert!(merged.iter().any(|p| p.name == "Gaming"));
+    }
+
+    #[test]
+    fn merge_presets_does_not_duplicate_or_readd_deleted_examples() {
+        let mut existing = default_presets();
+        existing.retain(|p| p.name != "Gaming");
+        existing.push(SavedPreset {
+            name: "Mine".to_string(),
+            config: CustomConfig::default(),
+        });
+        let (merged, changed) = merge_builtin_presets(existing.clone(), default_presets());
+        assert!(!changed);
+        assert_eq!(merged.len(), existing.len());
+        assert!(!merged.iter().any(|p| p.name == "Gaming"));
+    }
+
+    #[test]
+    fn legacy_saved_presets_deserialize_without_new_fields() {
+        let legacy = r#"[{"name":"Old","config":{"max_freq_pct":80,"turbo_enabled":false,"max_online_cores":0,"undervolt_mv":0,"gpu_mode":"Balanced","sata_alpm":"min_power","usb_autosuspend":false,"audio_power_save":true,"wifi_power_save":true,"dirty_writeback_cs":3000,"nmi_watchdog":true,"swappiness":40}}]"#;
+        let parsed: Vec<SavedPreset> = serde_json::from_str(legacy).expect("legacy presets parse");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "Old");
+        assert_eq!(parsed[0].config.hwp_dynamic_boost, None);
+        assert_eq!(parsed[0].config.intel_energy_efficiency, None);
     }
 
     #[test]

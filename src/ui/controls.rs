@@ -567,7 +567,7 @@ fn profile_meta(profile: Profile) -> (&'static str, &'static str) {
         ),
         Profile::Save => (
             "Save",
-            "Caps CPU frequency to 75%, prioritizes power efficiency, and enables bus/Wi-Fi saving.",
+            "Caps CPU frequency to 75%, disables Turbo Boost, prioritizes power efficiency, and enables bus/Wi-Fi saving.",
         ),
         Profile::Balanced => (
             "Balanced",

@@ -118,6 +118,57 @@ fn custom_gpu_target_mhz(mode: GpuMode, min_mhz: u32, max_mhz: u32) -> u32 {
     (min_mhz + ((max_mhz.saturating_sub(min_mhz)) * pct) / 100).clamp(min_mhz, max_mhz)
 }
 
+fn set_preset_tooltip(dd: &DropDown, text: &str) {
+    dd.set_tooltip_text(Some(text));
+    let mut child = dd.first_child();
+    while let Some(widget) = child {
+        if widget.downcast_ref::<gtk4::Popover>().is_none() {
+            widget.set_tooltip_text(Some(text));
+        }
+        child = widget.next_sibling();
+    }
+}
+
+fn describe_preset(name: &str, cfg: &CustomConfig) -> String {
+    let mut parts = vec![
+        format!("Max {}%", cfg.max_freq_pct),
+        format!("Turbo {}", if cfg.turbo_enabled { "on" } else { "off" }),
+    ];
+    if let Some(gov) = &cfg.governor {
+        parts.push(format!("Governor {}", gov));
+    }
+    if let Some(epp) = &cfg.epp {
+        parts.push(format!("EPP {}", epp));
+    }
+    parts.push(format!(
+        "GPU {}",
+        match cfg.gpu_mode {
+            GpuMode::LowPower => "Low Power",
+            GpuMode::Balanced => "Balanced",
+            GpuMode::HighPerformance => "High Performance",
+        }
+    ));
+    if let Some(pl1) = cfg.rapl_pl1_w {
+        parts.push(format!("PL1 {} W", pl1));
+    }
+    if let Some(pl2) = cfg.rapl_pl2_w {
+        parts.push(format!("PL2 {} W", pl2));
+    }
+    if cfg.undervolt_mv < 0 {
+        parts.push(format!("Undervolt {} mV", cfg.undervolt_mv));
+    }
+    if let Some(limit) = cfg.battery_charge_limit_pct {
+        parts.push(format!("Battery {}%", limit));
+    }
+    if cfg.hwp_dynamic_boost == Some(true) {
+        parts.push("HWP boost on".to_string());
+    }
+    if cfg.intel_energy_efficiency == Some(true) {
+        parts.push("Efficiency on".to_string());
+    }
+    format!("{} — {}", name, parts.join(" · "))
+}
+
 fn open_verify_dialog(parent: Option<Window>) {
     let hw = crate::backend::HardwareManager::new();
     let caps = hw.probe();
@@ -1023,7 +1074,7 @@ where
         Some(build_preset_model(&presets_state.borrow())),
         gtk4::Expression::NONE,
     );
-    preset_dd.set_tooltip_text(Some("Load a saved Custom Setup preset"));
+    set_preset_tooltip(&preset_dd, "Load a saved Custom Setup preset");
     preset_dd.add_css_class("preset-selector");
     preset_dd.set_hexpand(true);
 
@@ -1335,12 +1386,14 @@ where
             let sel = dd.selected();
             preset_action_stack.set_visible_child_name(if sel > 0 { "delete" } else { "save" });
             if sel == 0 {
+                set_preset_tooltip(dd, "Load a saved Custom Setup preset");
                 return;
             }
             let list = presets_state.borrow();
             let Some(preset) = list.get((sel - 1) as usize) else {
                 return;
             };
+            set_preset_tooltip(dd, &describe_preset(&preset.name, &preset.config));
             let cfg = &preset.config;
 
             suppress.set(true);
@@ -1419,6 +1472,7 @@ where
                     if dd.selected() != 0 {
                         dd.set_selected(0);
                     }
+                    set_preset_tooltip(&dd, "Load a saved Custom Setup preset");
                 }
             }
         })
@@ -1580,6 +1634,30 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preset_summary_describes_effects() {
+        let cfg = CustomConfig {
+            governor: Some("powersave".to_string()),
+            epp: Some("balance_power".to_string()),
+            max_freq_pct: 70,
+            turbo_enabled: false,
+            gpu_mode: GpuMode::LowPower,
+            rapl_pl1_w: Some(30),
+            hwp_dynamic_boost: Some(false),
+            intel_energy_efficiency: Some(true),
+            ..Default::default()
+        };
+        let text = describe_preset("Silent Coding", &cfg);
+        assert!(text.contains("Silent Coding"));
+        assert!(text.contains("Max 70%"));
+        assert!(text.contains("Turbo off"));
+        assert!(text.contains("Governor powersave"));
+        assert!(text.contains("EPP balance_power"));
+        assert!(text.contains("GPU Low Power"));
+        assert!(text.contains("PL1 30 W"));
+        assert!(text.contains("Efficiency on"));
+    }
 
     #[test]
     fn battery_option_index_maps_defaults_and_thresholds() {

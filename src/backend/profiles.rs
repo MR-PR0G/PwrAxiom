@@ -381,10 +381,10 @@ impl ProfileRegistry {
             return Ok(report);
         }
 
-        let mut script = String::new();
+        let mut script = String::from("fail=0\n");
         for (idx, step) in steps.iter().enumerate() {
             script.push_str(&format!(
-                "echo \"__PWRAXIOM_START__:{idx}\"\nerr=\"$( {{ {cmd}; }} 2>&1 )\"\nrc=$?\nif [ \"$rc\" -eq 0 ]; then echo \"__PWRAXIOM_OK__:{idx}\"; else printf '__PWRAXIOM_ERR__:%s:%s\\n' '{idx}' \"$(printf '%s' \"$err\" | tr '\\n' ' ' | cut -c1-240)\"; fi\n",
+                "echo \"__PWRAXIOM_START__:{idx}\"\nerr=\"$( {{ {cmd}; }} 2>&1 )\"\nrc=$?\nif [ \"$rc\" -eq 0 ]; then echo \"__PWRAXIOM_OK__:{idx}\"; else printf '__PWRAXIOM_ERR__:%s:%s\\n' '{idx}' \"$(printf '%s' \"$err\" | tr '\\n' ' ' | cut -c1-240)\" ; fail=1; fi\n",
                 idx = idx,
                 cmd = step.command,
             ));
@@ -394,9 +394,9 @@ impl ProfileRegistry {
             custom: custom.clone().clamped(caps.cpu_count),
         };
         if let Ok(state_json) = serde_json::to_string(&reapply_state) {
+            let quoted = shell_quote(&state_json);
             script.push_str(&format!(
-                "mkdir -p /var/lib/pwraxiom 2>/dev/null; printf '%s\\n' {} > /var/lib/pwraxiom/reapply.json 2>/dev/null || true\n",
-                shell_quote(&state_json)
+                "mkdir -p /var/lib/pwraxiom 2>/dev/null; if [ \"$fail\" -eq 0 ]; then printf '%s\\n' {quoted} > /var/lib/pwraxiom/reapply.json.tmp 2>/dev/null && mv -f /var/lib/pwraxiom/reapply.json.tmp /var/lib/pwraxiom/reapply.json 2>/dev/null && rm -f /var/lib/pwraxiom/reapply.json.partial 2>/dev/null || true; else printf '%s\\n' {quoted} > /var/lib/pwraxiom/reapply.json.partial 2>/dev/null || true; fi\n"
             ));
         }
 
@@ -670,7 +670,7 @@ fn build_profile_steps_impl(
             ),
             Profile::Save => (
                 75u8,
-                true,
+                false,
                 0usize,
                 GpuMode::LowPower,
                 "min_power",
@@ -1691,7 +1691,7 @@ pub fn verify_profile(
             ),
             Profile::Save => (
                 75u8,
-                true,
+                false,
                 0usize,
                 GpuMode::LowPower,
                 "min_power",
@@ -2488,6 +2488,311 @@ mod tests {
         let empty = evaluate_sata_policies("min_power", &[]);
         assert!(matches!(empty.status, VerifyStatus::Mismatch(_)));
         assert_eq!(empty.actual, "unreadable");
+    }
+
+    fn full_mock_caps() -> HardwareCapabilities {
+        let mut caps = mock_intel_caps();
+        caps.has_intel_no_turbo = true;
+        caps.has_max_perf_pct = true;
+        caps.has_intel_gpu_freq = true;
+        caps.has_intel_hda_audio = true;
+        caps.has_usb_buses = true;
+        caps.has_writeback = true;
+        caps.has_nmi_watchdog = true;
+        caps.has_swappiness = true;
+        caps.has_intel_epb = true;
+        caps.has_hwp_dynamic_boost = true;
+        caps.has_intel_energy_efficiency = true;
+        caps.available_io_schedulers = vec!["mq-deadline".to_string(), "bfq".to_string()];
+        caps.rapl_pl1_max_w = Some(45);
+        caps.rapl_pl2_max_w = Some(90);
+        caps.has_pcie_aspm = false;
+        caps.has_sata_storage = false;
+        caps.has_charge_limit = false;
+        caps.has_msr_undervolt = false;
+        caps
+    }
+
+    #[test]
+    fn save_profile_disables_turbo_boost() {
+        let caps = full_mock_caps();
+        let (steps, _) = build_profile_steps_impl(
+            Profile::Save,
+            &caps,
+            false,
+            &CustomConfig::default(),
+            false,
+        );
+        let turbo = steps
+            .iter()
+            .find(|s| s.subsystem == "CPU Turbo Boost")
+            .expect("Save turbo step missing");
+        assert_eq!(turbo.label, "Intel Turbo Boost → disabled");
+        assert!(turbo.command.contains("echo 1 > /sys/devices/system/cpu/intel_pstate/no_turbo"));
+        let items = verify_profile(Profile::Save, &caps, &CustomConfig::default(), false);
+        let turbo_v = items
+            .iter()
+            .find(|i| i.subsystem == "CPU Turbo Boost")
+            .expect("Save turbo verify missing");
+        assert_eq!(turbo_v.expected, "disabled");
+    }
+
+    #[test]
+    fn profile_build_steps_are_real_and_verified() {
+        let caps = full_mock_caps();
+        let custom = CustomConfig {
+            governor: Some("powersave".to_string()),
+            epp: Some("balance_power".to_string()),
+            max_freq_pct: 70,
+            min_freq_pct: 20,
+            turbo_enabled: false,
+            max_online_cores: 6,
+            gpu_mode: GpuMode::Balanced,
+            aspm_policy: None,
+            sata_alpm: "med_power_with_dipm".to_string(),
+            usb_autosuspend: true,
+            audio_power_save: true,
+            wifi_power_save: false,
+            dirty_writeback_cs: 1500,
+            nmi_watchdog: true,
+            swappiness: 60,
+            rapl_pl1_w: Some(30),
+            rapl_pl2_w: Some(60),
+            intel_gpu_max_mhz: Some(800),
+            intel_gpu_min_mhz: Some(500),
+            nvidia_autosuspend: None,
+            nvidia_pl_w: None,
+            battery_charge_limit_pct: None,
+            intel_epb: Some(6),
+            io_scheduler: Some("mq-deadline".to_string()),
+            hwp_dynamic_boost: Some(false),
+            intel_energy_efficiency: Some(true),
+            undervolt_mv: 0,
+        };
+        for profile in [
+            Profile::UltraSave,
+            Profile::Save,
+            Profile::Balanced,
+            Profile::Performance,
+            Profile::Custom,
+        ] {
+            let (steps, _) = build_profile_steps_impl(profile, &caps, false, &custom, false);
+            assert!(!steps.is_empty(), "{:?} produced no steps", profile);
+            let items = verify_profile(profile, &caps, &custom, false);
+            let verified: std::collections::HashSet<&str> =
+                items.iter().map(|i| i.subsystem.as_str()).collect();
+            for step in &steps {
+                assert!(!step.label.is_empty(), "{:?} empty label", profile);
+                assert!(!step.subsystem.is_empty(), "{:?} empty subsystem", profile);
+                assert!(!step.command.trim().is_empty(), "{:?} empty command", profile);
+                assert!(
+                    !step.command.contains("{}") && !step.command.contains("{target"),
+                    "{:?} has unresolved placeholder in {}",
+                    profile,
+                    step.command
+                );
+                assert!(
+                    verified.contains(step.subsystem.as_str()),
+                    "{:?} build step '{}' has no matching verify item",
+                    profile,
+                    step.subsystem
+                );
+            }
+        }
+    }
+
+    fn assert_profile_parity(
+        caps: &HardwareCapabilities,
+        custom: &CustomConfig,
+        profiles: &[Profile],
+    ) {
+        for &profile in profiles {
+            let (steps, _) = build_profile_steps_impl(profile, caps, false, custom, false);
+            assert!(!steps.is_empty(), "{:?} produced no steps", profile);
+            let items = verify_profile(profile, caps, custom, false);
+            let verified: std::collections::HashSet<&str> =
+                items.iter().map(|i| i.subsystem.as_str()).collect();
+            for step in &steps {
+                assert!(!step.label.is_empty(), "{:?} empty label", profile);
+                assert!(!step.subsystem.is_empty(), "{:?} empty subsystem", profile);
+                assert!(!step.command.trim().is_empty(), "{:?} empty command", profile);
+                assert!(
+                    !step.command.contains("{}") && !step.command.contains("{target"),
+                    "{:?} has unresolved placeholder in {}",
+                    profile,
+                    step.command
+                );
+                assert!(
+                    verified.contains(step.subsystem.as_str()),
+                    "{:?} build step '{}' has no matching verify item",
+                    profile,
+                    step.subsystem
+                );
+            }
+        }
+    }
+
+    fn cpufreq_fallback_caps() -> HardwareCapabilities {
+        HardwareCapabilities {
+            cpu_count: 8,
+            scaling_driver: Some("acpi-cpufreq".to_string()),
+            available_governors: ["performance", "powersave", "schedutil", "conservative", "ondemand"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            available_epp: Vec::new(),
+            has_intel_pstate: false,
+            has_intel_no_turbo: false,
+            has_amd_pstate: false,
+            has_cpufreq_boost: true,
+            has_pcie_aspm: false,
+            has_sata_storage: true,
+            has_intel_hda_audio: true,
+            has_usb_buses: true,
+            has_nmi_watchdog: true,
+            has_swappiness: true,
+            has_writeback: true,
+            has_cores_online: true,
+            has_max_perf_pct: false,
+            cpu_min_freq_khz: Some(400_000),
+            cpu_max_freq_khz: Some(4_000_000),
+            has_charge_limit: true,
+            available_io_schedulers: vec!["mq-deadline".to_string(), "bfq".to_string()],
+            rapl_pl1_max_w: Some(45),
+            rapl_pl2_max_w: Some(90),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn cpufreq_fallback_profiles_build_and_verify_real_steps() {
+        let caps = cpufreq_fallback_caps();
+        let custom = CustomConfig {
+            governor: Some("powersave".to_string()),
+            max_freq_pct: 70,
+            turbo_enabled: false,
+            max_online_cores: 6,
+            sata_alpm: "min_power".to_string(),
+            usb_autosuspend: true,
+            audio_power_save: true,
+            battery_charge_limit_pct: Some(80),
+            rapl_pl1_w: Some(30),
+            rapl_pl2_w: Some(60),
+            io_scheduler: Some("mq-deadline".to_string()),
+            ..Default::default()
+        };
+        let profiles = [
+            Profile::UltraSave,
+            Profile::Save,
+            Profile::Balanced,
+            Profile::Performance,
+            Profile::Custom,
+        ];
+        assert_profile_parity(&caps, &custom, &profiles);
+
+        let (save_steps, _) = build_profile_steps_impl(Profile::Save, &caps, false, &custom, false);
+        let boost = save_steps
+            .iter()
+            .find(|s| s.subsystem == "CPU Boost")
+            .expect("Save cpufreq boost step missing");
+        assert_eq!(boost.label, "CPU Boost → disabled");
+        assert!(boost.command.contains("echo 0 > /sys/devices/system/cpu/cpufreq/boost"));
+        let save_items = verify_profile(Profile::Save, &caps, &custom, false);
+        let boost_v = save_items
+            .iter()
+            .find(|i| i.subsystem == "CPU Boost")
+            .expect("Save cpufreq boost verify missing");
+        assert_eq!(boost_v.expected, "disabled");
+
+        let (custom_steps, _) =
+            build_profile_steps_impl(Profile::Custom, &caps, false, &custom, false);
+        assert!(custom_steps.iter().any(|s| s.subsystem == "CPU Max Freq"
+            && s.command.contains("scaling_max_freq")));
+        assert!(custom_steps.iter().any(|s| s.subsystem == "SATA ALPM"));
+        assert!(custom_steps.iter().any(|s| s.subsystem == "Battery Charge Limit"));
+    }
+
+    #[test]
+    fn amd_pstate_profiles_build_and_verify_real_steps() {
+        let caps = HardwareCapabilities {
+            cpu_count: 16,
+            scaling_driver: Some("amd-pstate-epp".to_string()),
+            available_governors: vec!["powersave".to_string(), "performance".to_string()],
+            available_epp: ["power", "balance_power", "balance_performance", "performance"]
+                .into_iter()
+                .map(str::to_string)
+                .collect(),
+            has_intel_pstate: false,
+            has_amd_pstate: true,
+            has_intel_no_turbo: false,
+            has_cpufreq_boost: true,
+            has_writeback: true,
+            has_nmi_watchdog: true,
+            has_cores_online: true,
+            has_max_perf_pct: false,
+            cpu_min_freq_khz: Some(400_000),
+            cpu_max_freq_khz: Some(5_000_000),
+            has_amd_gpu_dpm: true,
+            rapl_pl1_max_w: Some(45),
+            rapl_pl2_max_w: Some(90),
+            ..Default::default()
+        };
+        let custom = CustomConfig {
+            governor: Some("powersave".to_string()),
+            epp: Some("balance_power".to_string()),
+            max_freq_pct: 75,
+            turbo_enabled: false,
+            gpu_mode: GpuMode::LowPower,
+            rapl_pl1_w: Some(30),
+            rapl_pl2_w: Some(60),
+            ..Default::default()
+        };
+        let profiles = [
+            Profile::UltraSave,
+            Profile::Save,
+            Profile::Balanced,
+            Profile::Performance,
+            Profile::Custom,
+        ];
+        assert_profile_parity(&caps, &custom, &profiles);
+
+        let (save_steps, _) = build_profile_steps_impl(Profile::Save, &caps, false, &custom, false);
+        assert!(save_steps
+            .iter()
+            .any(|s| s.subsystem == "CPU Governor" && s.target == "powersave"));
+        assert!(save_steps
+            .iter()
+            .any(|s| s.subsystem == "CPU EPP" && s.target == "balance_power"));
+        assert!(save_steps
+            .iter()
+            .any(|s| s.subsystem == "CPU Boost" && s.target == "off"));
+        assert!(save_steps
+            .iter()
+            .any(|s| s.subsystem == "AMD GPU DPM" && s.target == "low"));
+        let save_items = verify_profile(Profile::Save, &caps, &custom, false);
+        assert!(save_items
+            .iter()
+            .any(|i| i.subsystem == "CPU EPP" && i.expected == "balance_power"));
+        assert!(save_items
+            .iter()
+            .any(|i| i.subsystem == "CPU Boost" && i.expected == "disabled"));
+    }
+
+    #[test]
+    fn unavailable_hardware_skips_all_profile_steps() {
+        let caps = HardwareCapabilities::default();
+        let custom = CustomConfig::default();
+        for profile in [
+            Profile::UltraSave,
+            Profile::Save,
+            Profile::Balanced,
+            Profile::Performance,
+        ] {
+            let (steps, _) = build_profile_steps_impl(profile, &caps, false, &custom, false);
+            assert!(steps.is_empty(), "{:?} should skip unavailable hardware", profile);
+            let items = verify_profile(profile, &caps, &custom, false);
+            assert!(items.is_empty(), "{:?} verify should skip unavailable hardware", profile);
+        }
     }
 
     #[test]

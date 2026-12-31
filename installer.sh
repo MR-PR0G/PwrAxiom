@@ -10,7 +10,7 @@ NC='\033[0m'
 BOLD='\033[1m'
 
 echo -e "${BLUE}${BOLD}=========================================${NC}"
-echo -e "${BLUE}${BOLD}       Power Axiom Installer v0.5.0      ${NC}"
+echo -e "${BLUE}${BOLD}       Power Axiom Installer v0.5.1      ${NC}"
 echo -e "${BLUE}${BOLD}=========================================${NC}"
 
 if [ "$EUID" -ne 0 ]; then

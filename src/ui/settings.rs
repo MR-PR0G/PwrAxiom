@@ -10,7 +10,7 @@ use std::process::Command;
 use std::rc::Rc;
 use std::time::Duration;
 
-use crate::backend::{error_log, ApplyError, BackendManager};
+use crate::backend::{error_log, usage_history, ApplyError, BackendManager};
 use crate::config;
 use crate::ui::widgets::{AxiomSlider, ChoiceSlider};
 
@@ -653,6 +653,350 @@ fn open_errors_popup(parent: &Window, refresh_card: Rc<dyn Fn()>) {
     );
 }
 
+fn local_day_key(timestamp: u64) -> Option<String> {
+    glib::DateTime::from_unix_local(timestamp as i64)
+        .ok()
+        .and_then(|dt| dt.format("%Y-%m-%d").ok())
+        .map(|s| s.to_string())
+}
+
+fn usage_day_label(timestamp: u64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let Some(key) = local_day_key(timestamp) else {
+        return error_log::relative_time(timestamp);
+    };
+    if local_day_key(now).as_deref() == Some(key.as_str()) {
+        return "Today".to_string();
+    }
+    if local_day_key(now.saturating_sub(86_400)).as_deref() == Some(key.as_str()) {
+        return "Yesterday".to_string();
+    }
+    key
+}
+
+fn usage_entry_row(entry: &usage_history::UsageEntry) -> GtkBox {
+    let row = GtkBox::new(Orientation::Vertical, 4);
+    row.add_css_class("error-row");
+
+    let meta = GtkBox::new(Orientation::Horizontal, 6);
+    let app = Label::builder()
+        .label(&entry.name)
+        .css_classes(["usage-app-name"])
+        .halign(Align::Start)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .hexpand(true)
+        .build();
+    let badge = Label::builder()
+        .label(&entry.category)
+        .css_classes(["error-source-badge"])
+        .halign(Align::Start)
+        .build();
+    let pid_lbl = Label::builder()
+        .label(format!("PID {}", entry.pid))
+        .css_classes(["auth-sub"])
+        .halign(Align::Start)
+        .build();
+    let time_lbl = Label::builder()
+        .label(error_log::relative_time(entry.timestamp))
+        .css_classes(["auth-sub"])
+        .halign(Align::End)
+        .build();
+    meta.append(&app);
+    meta.append(&badge);
+    meta.append(&pid_lbl);
+    meta.append(&time_lbl);
+    row.append(&meta);
+
+    let detail_row = GtkBox::new(Orientation::Horizontal, 8);
+    let detail = Label::builder()
+        .label(&entry.detail)
+        .css_classes(["error-row-message"])
+        .halign(Align::Start)
+        .wrap(true)
+        .wrap_mode(gtk4::pango::WrapMode::WordChar)
+        .hexpand(true)
+        .xalign(0.0)
+        .build();
+    detail_row.append(&detail);
+
+    let status = Label::builder()
+        .label("")
+        .css_classes(["auth-sub", "usage-action-status"])
+        .halign(Align::End)
+        .build();
+    let running = usage_history::process_is_running(entry.pid, &entry.name);
+    if running {
+        let stop_btn = Button::with_label("Stop");
+        stop_btn.add_css_class("git-btn");
+        stop_btn.add_css_class("error-copy-btn");
+        stop_btn.set_tooltip_text(Some("Send SIGTERM to this process"));
+        let force_btn = Button::with_label("Force Kill");
+        force_btn.add_css_class("git-btn");
+        force_btn.add_css_class("error-copy-btn");
+        force_btn.add_css_class("usage-kill-btn");
+        force_btn.set_tooltip_text(Some("Send SIGKILL to this process"));
+        let stop_w = stop_btn.downgrade();
+        let force_w = force_btn.downgrade();
+        for (btn, force) in [(&stop_btn, false), (&force_btn, true)] {
+            let pid = entry.pid;
+            let name = entry.name.clone();
+            let status = status.clone();
+            let btn_w = btn.downgrade();
+            let stop_w = stop_w.clone();
+            let force_w = force_w.clone();
+            btn.connect_clicked(move |_| {
+                match usage_history::stop_process(pid, &name, force) {
+                    Ok(()) => {
+                        status.set_label(if force {
+                            "SIGKILL sent"
+                        } else {
+                            "SIGTERM sent"
+                        });
+                        if force {
+                            if let Some(b) = stop_w.upgrade() {
+                                b.set_sensitive(false);
+                            }
+                            if let Some(b) = force_w.upgrade() {
+                                b.set_sensitive(false);
+                            }
+                        } else if let Some(b) = btn_w.upgrade() {
+                            b.set_sensitive(false);
+                        }
+                    }
+                    Err(err) => {
+                        status.set_label("Action failed");
+                        status.set_tooltip_text(Some(&err));
+                        error_log::record("Guardian", &err);
+                        if let Some(b) = btn_w.upgrade() {
+                            b.set_sensitive(false);
+                        }
+                    }
+                }
+            });
+        }
+        detail_row.append(&status);
+        detail_row.append(&stop_btn);
+        detail_row.append(&force_btn);
+    } else {
+        let not_running = Label::builder()
+            .label("Not running")
+            .css_classes(["auth-sub", "usage-not-running"])
+            .halign(Align::End)
+            .build();
+        detail_row.append(&not_running);
+    }
+    row.append(&detail_row);
+    row
+}
+
+fn fill_usage_list(list: &GtkBox, entries: &[usage_history::UsageEntry]) {
+    while let Some(child) = list.first_child() {
+        list.remove(&child);
+    }
+    if entries.is_empty() {
+        list.append(
+            &Label::builder()
+                .label("No high-usage apps recorded yet. Guardian records CPU/RAM/GPU alerts and periodic top-3 snapshots while the Background Daemon is running.")
+                .css_classes(["auth-sub"])
+                .halign(Align::Start)
+                .wrap(true)
+                .build(),
+        );
+        return;
+    }
+    let mut last_day = String::new();
+    for entry in entries {
+        let day = usage_day_label(entry.timestamp);
+        if day != last_day {
+            let header = Label::builder()
+                .label(&day)
+                .css_classes(["usage-day-label"])
+                .halign(Align::Start)
+                .build();
+            list.append(&header);
+            last_day = day;
+        }
+        list.append(&usage_entry_row(entry));
+    }
+}
+
+fn open_usage_history_popup(parent: &Window, refresh_card: Rc<dyn Fn()>) {
+    let popup = Window::builder()
+        .title("Recent High-Usage Apps — Power Axiom")
+        .modal(true)
+        .default_width(640)
+        .default_height(480)
+        .resizable(true)
+        .build();
+    popup.add_css_class("auth-win");
+    popup.add_css_class("errors-popup");
+    popup.set_transient_for(Some(parent));
+    popup.set_opacity(0.0);
+
+    let root = GtkBox::new(Orientation::Vertical, 10);
+    root.set_margin_top(18);
+    root.set_margin_bottom(18);
+    root.set_margin_start(18);
+    root.set_margin_end(18);
+
+    let header = GtkBox::new(Orientation::Horizontal, 8);
+    let title = Label::builder()
+        .label("RECENT HIGH-USAGE APPS")
+        .css_classes(["auth-title"])
+        .halign(Align::Start)
+        .hexpand(true)
+        .build();
+    let close_btn = Button::with_label("Close");
+    close_btn.add_css_class("git-btn");
+    close_btn.connect_clicked(clone!(@weak popup => move |_| popup.close()));
+    header.append(&title);
+    header.append(&close_btn);
+
+    let toolbar = GtkBox::new(Orientation::Horizontal, 8);
+    let count_lbl = Label::builder()
+        .label("")
+        .css_classes(["error-count-label"])
+        .halign(Align::Start)
+        .hexpand(true)
+        .build();
+    let clear_btn = Button::with_label("Clear History");
+    clear_btn.add_css_class("git-btn");
+    clear_btn.add_css_class("error-clear-btn");
+    toolbar.append(&count_lbl);
+    toolbar.append(&clear_btn);
+
+    let list_box = GtkBox::new(Orientation::Vertical, 8);
+    let scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::External)
+        .vexpand(true)
+        .css_classes(["hidden-scroll"])
+        .child(&list_box)
+        .build();
+
+    let refresh_popup: Rc<dyn Fn()> = {
+        let list_box = list_box.clone();
+        let count_lbl = count_lbl.clone();
+        let refresh_card = refresh_card.clone();
+        Rc::new(move || {
+            let entries = usage_history::recent(200);
+            let count = usage_history::count();
+            let plural = if count == 1 { "" } else { "s" };
+            count_lbl.set_label(&format!("{} event{} · last 7 days", count, plural));
+            fill_usage_list(&list_box, &entries);
+            refresh_card();
+        })
+    };
+    refresh_popup();
+
+    {
+        let refresh_popup = refresh_popup.clone();
+        clear_btn.connect_clicked(move |_| {
+            usage_history::clear();
+            refresh_popup();
+        });
+    }
+
+    root.append(&header);
+    root.append(&toolbar);
+    root.append(&scroll);
+    popup.set_child(Some(&root));
+    popup.present();
+
+    let step = Rc::new(Cell::new(0u32));
+    glib::timeout_add_local(
+        Duration::from_millis(16),
+        clone!(@weak popup => @default-return glib::ControlFlow::Break, move || {
+            let next = step.get() + 1;
+            step.set(next);
+            popup.set_opacity((next as f64 / 12.0).min(1.0));
+            if next >= 12 {
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        }),
+    );
+}
+
+fn build_usage_history_card(parent: &Window) -> GtkBox {
+    let card = build_card_container("Recent High-Usage Apps");
+    let row = GtkBox::new(Orientation::Horizontal, 8);
+    row.add_css_class("error-summary-row");
+    row.set_valign(Align::Center);
+    row.set_hexpand(true);
+
+    let icon = Image::from_icon_name("dialog-information-symbolic");
+    icon.set_pixel_size(16);
+    icon.add_css_class("error-summary-icon");
+    icon.set_valign(Align::Center);
+
+    let summary = Label::builder()
+        .label("No high-usage apps recorded")
+        .css_classes(["error-summary-text"])
+        .halign(Align::Start)
+        .valign(Align::Center)
+        .hexpand(true)
+        .ellipsize(gtk4::pango::EllipsizeMode::End)
+        .single_line_mode(true)
+        .build();
+
+    let view_btn = Button::with_label("View");
+    view_btn.add_css_class("git-btn");
+    view_btn.add_css_class("error-view-btn");
+    view_btn.set_valign(Align::Center);
+    view_btn.set_tooltip_text(Some("Open recent high-usage apps"));
+
+    let refresh_card: Rc<dyn Fn()> = {
+        let summary = summary.clone();
+        Rc::new(move || {
+            let count = usage_history::count();
+            if count == 0 {
+                summary.set_label("No high-usage apps recorded");
+            } else {
+                let latest = usage_history::recent(1)
+                    .into_iter()
+                    .next()
+                    .map(|e| format!("{} ({})", e.name, e.category))
+                    .unwrap_or_default();
+                let plural = if count == 1 { "" } else { "s" };
+                summary.set_label(&format!("{} event{} · {}", count, plural, latest));
+            }
+        })
+    };
+    refresh_card();
+
+    {
+        let parent_w = parent.downgrade();
+        let refresh_card = refresh_card.clone();
+        view_btn.connect_clicked(move |_| {
+            if let Some(p) = parent_w.upgrade() {
+                open_usage_history_popup(&p, refresh_card.clone());
+            }
+        });
+    }
+    {
+        let parent_w = parent.downgrade();
+        let refresh_card = refresh_card.clone();
+        let gesture = GestureClick::new();
+        gesture.connect_released(move |_, _, _, _| {
+            if let Some(p) = parent_w.upgrade() {
+                open_usage_history_popup(&p, refresh_card.clone());
+            }
+        });
+        row.add_controller(gesture);
+    }
+
+    row.append(&icon);
+    row.append(&summary);
+    row.append(&view_btn);
+    card.append(&row);
+    card
+}
+
 fn build_errors_card(parent: &Window) -> GtkBox {
     let card = build_card_container("Recent Errors");
     let row = GtkBox::new(Orientation::Horizontal, 8);
@@ -859,7 +1203,7 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
     let daemon_sw = Switch::new();
     daemon_sw.set_active(is_daemon_active());
     daemon_sw.set_valign(Align::Center);
-    daemon_card.append(&create_row("Auto AC/Battery & CPU Watchdog", &daemon_sw));
+    daemon_card.append(&create_row("Axiom Guardian", &daemon_sw));
 
     let detected_daemons = match BackendManager::global().lock() {
         Ok(m) => {
@@ -875,7 +1219,7 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
     daemon_card.append(
         &Label::builder()
             .label(format!(
-                "Lightweight headless service (pwraxiom-daemon) • System: {}",
+                "Smart headless guardian (pwraxiom-daemon): AC/Battery switching, per-app boost, CPU/RAM/GPU watchdog & usage history • System: {}",
                 detected_daemons
             ))
             .css_classes(["auth-sub"])
@@ -883,6 +1227,19 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
             .wrap(true)
             .build(),
     );
+    if detected_daemons != "none" && detected_daemons != "unknown" {
+        daemon_card.append(
+            &Label::builder()
+                .label(format!(
+                    "System power daemon active ({}). It may overwrite manual CPU/Turbo/EPP changes; Power Axiom verifies settings after apply.",
+                    detected_daemons
+                ))
+                .css_classes(["ppd-warning"])
+                .halign(Align::Start)
+                .wrap(true)
+                .build(),
+        );
+    }
 
     let d_err_rc = open_dialog_rc.clone();
     daemon_sw.connect_state_set(clone!(@weak dialog => @default-return glib::Propagation::Proceed, move |sw, desired| {
@@ -1197,7 +1554,11 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
     );
     scroll_content.append(&notif_card);
 
-    // ---- 3.7. Recent Errors (count + smooth inspect popup with copy/clear) ----
+    // ---- 3.7. Recent High-Usage Apps (Guardian history) ----
+    let usage_card = build_usage_history_card(&dialog);
+    scroll_content.append(&usage_card);
+
+    // ---- 3.8. Recent Errors (count + smooth inspect popup with copy/clear) ----
     let errors_card = build_errors_card(&dialog);
     scroll_content.append(&errors_card);
 

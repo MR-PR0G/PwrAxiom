@@ -49,7 +49,7 @@ fn print_cli_status() -> ExitCode {
     let online = std::fs::read_to_string("/sys/devices/system/cpu/online")
         .unwrap_or_else(|_| "N/A".to_string());
 
-    println!("Power Axiom v0.5.0");
+    println!("Power Axiom v0.5.1");
     println!("  Profile  : {:?}", profile);
     println!(
         "  CPU      : {} ({} cores, online: {})",
@@ -354,7 +354,7 @@ fn run_reapply() -> ExitCode {
 }
 
 fn print_help() {
-    println!("Power Axiom v0.5.0 — Linux Power Management & Monitoring");
+    println!("Power Axiom v0.5.1 — Linux Power Management & Monitoring");
     println!();
     println!("Usage:");
     println!("  pwraxiom                    Launch the GTK4 graphical interface");
@@ -402,6 +402,7 @@ fn run_daemon() -> ExitCode {
     let mut pre_boost_target: Option<String> = None;
     let mut last_ppd_error: Option<String> = None;
     let mut warned_no_ppd = false;
+    let mut loop_tick: u64 = 0;
 
     loop {
         let (auto, cfg_err) = config::load_automation_detailed();
@@ -511,8 +512,9 @@ fn run_daemon() -> ExitCode {
             }
         }
 
-        let alerts = watchdog.check(caps.cpu_count);
+        let (alerts, top_usage) = watchdog.check_with_top(caps.cpu_count);
         for alert in alerts {
+            backend::usage_history::record_alert(&alert);
             let detail = match &alert.kind {
                 backend::AlertKind::Cpu {
                     usage_pct,
@@ -534,6 +536,11 @@ fn run_daemon() -> ExitCode {
                 notify_hub.notify_process_alert(&alert);
             }
         }
+        if loop_tick > 0 && loop_tick.is_multiple_of(30) {
+            for usage in &top_usage {
+                backend::usage_history::record_usage(usage);
+            }
+        }
 
         if let Some(alert) = thermal.check() {
             println!(
@@ -548,6 +555,7 @@ fn run_daemon() -> ExitCode {
             }
         }
 
+        loop_tick = loop_tick.wrapping_add(1);
         std::thread::sleep(Duration::from_secs(10));
     }
 }

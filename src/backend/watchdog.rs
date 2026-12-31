@@ -54,6 +54,16 @@ pub struct ProcessAlert {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct ProcessUsage {
+    pub pid: u32,
+    pub name: String,
+    pub cpu_single_pct: f64,
+    pub cpu_total_pct: f64,
+    pub ram_pct: f64,
+    pub ram_mb: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct ThermalAlert {
     pub temp_c: f64,
     pub sensor: String,
@@ -516,17 +526,24 @@ impl ProcessWatchdog {
     /// processes that exceeded CPU, RAM, or GPU thresholds continuously for at
     /// least `sustain_secs` and are not currently in cooldown.
     pub fn check(&mut self, num_cores: usize) -> Vec<ProcessAlert> {
+        self.check_with_top(num_cores).0
+    }
+
+    /// Like `check`, and also returns the top 3 CPU/RAM processes for periodic
+    /// history snapshots even when they are below Guardian thresholds.
+    pub fn check_with_top(&mut self, num_cores: usize) -> (Vec<ProcessAlert>, Vec<ProcessUsage>) {
         let now = Instant::now();
         let cores = num_cores.max(1) as f64;
         let total_mem_kb = fs::read_to_string("/proc/meminfo")
             .ok()
             .and_then(|content| parse_mem_total_kb(&content));
         let mut alerts = Vec::new();
+        let mut top_candidates: Vec<ProcessUsage> = Vec::new();
         let mut seen_pids = HashSet::new();
 
         let entries = match fs::read_dir("/proc") {
             Ok(e) => e,
-            Err(_) => return alerts,
+            Err(_) => return (alerts, Vec::new()),
         };
 
         for entry in entries.flatten() {
@@ -580,7 +597,8 @@ impl ProcessWatchdog {
                 self.high_since.remove(&(pid, AlertCategory::Cpu));
             }
 
-            if let Some((pct_of_ram, rss_mb)) = memory_usage_for_pid(total_mem_kb, pid) {
+            let memory = memory_usage_for_pid(total_mem_kb, pid);
+            if let Some((pct_of_ram, rss_mb)) = memory {
                 if pct_of_ram > self.memory_threshold_pct {
                     self.maybe_raise(
                         pid,
@@ -595,6 +613,19 @@ impl ProcessWatchdog {
                     );
                 } else {
                     self.high_since.remove(&(pid, AlertCategory::Memory));
+                }
+            }
+            if pid > 1 && pid != std::process::id() {
+                let (ram_pct, ram_mb) = memory.unwrap_or((0.0, 0.0));
+                if single_core_pct >= 0.5 || normalized_pct >= 0.5 || ram_pct >= 0.5 {
+                    top_candidates.push(ProcessUsage {
+                        pid,
+                        name: name.clone(),
+                        cpu_single_pct: single_core_pct,
+                        cpu_total_pct: normalized_pct,
+                        ram_pct,
+                        ram_mb,
+                    });
                 }
             }
         }
@@ -627,8 +658,22 @@ impl ProcessWatchdog {
         self.last_alert
             .retain(|(pid, _), _| seen_pids.contains(pid));
 
-        alerts
+        (alerts, top_usage(top_candidates, 3))
     }
+}
+
+fn usage_score(usage: &ProcessUsage) -> f64 {
+    usage.cpu_single_pct.max(usage.ram_pct)
+}
+
+fn top_usage(mut candidates: Vec<ProcessUsage>, limit: usize) -> Vec<ProcessUsage> {
+    candidates.sort_by(|a, b| {
+        usage_score(b)
+            .partial_cmp(&usage_score(a))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    candidates.truncate(limit);
+    candidates
 }
 
 /// Builds a desktop notification request with Kill Process / Ignore actions
@@ -813,6 +858,31 @@ mod tests {
         assert!(req.summary.contains("High GPU Temperature"));
         assert!(req.body.contains("GPU reached 86°C"));
         assert!(req.body.contains("amdgpu"));
+    }
+
+    #[test]
+    fn top_usage_sorts_by_cpu_or_ram_score_and_limits() {
+        let make = |pid, name: &str, cpu, ram| ProcessUsage {
+            pid,
+            name: name.to_string(),
+            cpu_single_pct: cpu,
+            cpu_total_pct: cpu / 4.0,
+            ram_pct: ram,
+            ram_mb: ram * 100.0,
+        };
+        let top = top_usage(
+            vec![
+                make(1, "low", 3.0, 1.0),
+                make(2, "ram-heavy", 2.0, 40.0),
+                make(3, "cpu-heavy", 75.0, 5.0),
+                make(4, "mid", 20.0, 20.0),
+            ],
+            3,
+        );
+        assert_eq!(top.len(), 3);
+        assert_eq!(top[0].name, "cpu-heavy");
+        assert_eq!(top[1].name, "ram-heavy");
+        assert_eq!(top[2].name, "mid");
     }
 
     #[test]
