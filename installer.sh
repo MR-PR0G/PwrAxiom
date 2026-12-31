@@ -362,9 +362,28 @@ else
     exit 1
 fi
 
+install_debian_deps() {
+    apt-get update
+    local pkgs=("libgtk-4-1" "libdrm2" "libvulkan1" "pciutils" "curl" "iw" "lm-sensors")
+    if apt-cache show libglib2.0-0t64 &>/dev/null; then
+        pkgs+=("libglib2.0-0t64")
+    else
+        pkgs+=("libglib2.0-0")
+    fi
+    if apt-cache show pkexec &>/dev/null; then
+        pkgs+=("pkexec")
+        if apt-cache show polkitd &>/dev/null; then
+            pkgs+=("polkitd")
+        fi
+    elif apt-cache show policykit-1 &>/dev/null; then
+        pkgs+=("policykit-1")
+    fi
+    apt-get install -y "${pkgs[@]}"
+    apt-get install -y linux-cpupower || true
+}
+
 install_deps() {
     local pkgs_arch=("gtk4" "glib2" "libdrm" "mesa" "cairo" "pango" "graphene" "dbus" "pciutils" "polkit" "curl" "iw" "lm_sensors" "cpupower")
-    local pkgs_debian=("libgtk-4-1" "libglib2.0-0t64" "libdrm2" "libvulkan1" "pciutils" "pkexec" "polkitd" "curl" "iw" "lm-sensors")
     local pkgs_fedora=("gtk4" "glib2" "libdrm" "vulkan-loader" "pciutils" "polkit" "curl" "iw" "lm_sensors" "kernel-tools")
     local pkgs_suse=("libgtk-4-1" "libglib-2_0-0" "libdrm2" "libvulkan1" "pciutils" "polkit" "curl" "iw" "sensors" "cpupower")
 
@@ -375,13 +394,7 @@ install_deps() {
             ;;
         ubuntu|debian|pop|linuxmint|zorin)
             echo -e "${GREEN}Detected Debian/Ubuntu-based system.${NC}"
-            apt-get update
-            if apt-cache show libglib2.0-0t64 &>/dev/null && apt-cache show pkexec &>/dev/null; then
-                apt-get install -y "${pkgs_debian[@]}"
-            else
-                apt-get install -y libgtk-4-1 libglib2.0-0 libdrm2 libvulkan1 pciutils policykit-1 curl iw lm-sensors
-            fi
-            apt-get install -y linux-cpupower || true
+            install_debian_deps
             ;;
         fedora|rhel|centos|rocky|almalinux)
             echo -e "${GREEN}Detected Fedora/RHEL-based system.${NC}"
@@ -395,13 +408,7 @@ install_deps() {
             if [[ "$OS_LIKE" == *"arch"* ]]; then
                 pacman -S --needed --noconfirm "${pkgs_arch[@]}"
             elif [[ "$OS_LIKE" == *"debian"* || "$OS_LIKE" == *"ubuntu"* ]]; then
-                apt-get update
-                if apt-cache show libglib2.0-0t64 &>/dev/null && apt-cache show pkexec &>/dev/null; then
-                    apt-get install -y "${pkgs_debian[@]}"
-                else
-                    apt-get install -y libgtk-4-1 libglib2.0-0 libdrm2 libvulkan1 pciutils policykit-1 curl iw lm-sensors
-                fi
-                apt-get install -y linux-cpupower || true
+                install_debian_deps
             elif [[ "$OS_LIKE" == *"fedora"* || "$OS_LIKE" == *"rhel"* ]]; then
                 dnf install -y "${pkgs_fedora[@]}"
             elif [[ "$OS_LIKE" == *"suse"* ]]; then

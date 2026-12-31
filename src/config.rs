@@ -11,7 +11,7 @@ const PROFILE_FILE: &str = "profile";
 const CUSTOM_FILE: &str = "custom.json";
 const PRESETS_FILE: &str = "presets.json";
 const AUTOMATION_FILE: &str = "automation.json";
-const DEFAULT_THEME_COLOR: &str = "#ffaa00";
+pub const DEFAULT_THEME_COLOR: &str = "#0a84ff";
 
 fn default_notifications_enabled() -> bool {
     true
@@ -223,6 +223,12 @@ pub fn load_theme() -> String {
     if let Ok(content) = fs::read_to_string(theme_config_path()) {
         let trimmed = content.trim();
         if is_valid_hex_color(trimmed) {
+            let migration_marker = config_dir().join("theme_v2");
+            if trimmed.eq_ignore_ascii_case("#ffaa00") && !migration_marker.exists() {
+                let _ = fs::write(migration_marker, "1");
+                save_theme(DEFAULT_THEME_COLOR);
+                return DEFAULT_THEME_COLOR.to_string();
+            }
             return trimmed.to_string();
         }
     }

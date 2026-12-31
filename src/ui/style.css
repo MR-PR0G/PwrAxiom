@@ -1,44 +1,50 @@
-/* Default GTK4 theme color definitions (Amber/Yellow default, overridden dynamically) */
-@define-color primary_color #ffaa00;
-@define-color secondary_color rgba(255, 170, 0, 0.24);
+/* Default GTK4 theme color definitions (Apple System Blue default, overridden dynamically) */
+@define-color primary_color #0a84ff;
+@define-color secondary_color rgba(10, 132, 255, 0.24);
 
 window {
-    background-color: #020304;
-    color: #f1f5f9;
+    background-image: linear-gradient(155deg, #101013 0%, #0b0b0d 48%, #070709 100%);
+    color: #f5f5f7;
 }
 
 window.light-theme {
-    background-color: #eef1f6;
-    color: #0f172a;
+    background-image: linear-gradient(155deg, #f8f8fb 0%, #f2f2f7 100%);
+    background-color: #f2f2f7;
+    color: #1d1d1f;
 }
 
 window.light-theme.settings-win {
-    background-color: #eef1f6;
-    border: 1px solid rgba(15, 23, 42, 0.14);
+    background-color: #f2f2f7;
+    border: 1px solid rgba(15, 23, 42, 0.12);
 }
 
 /* ================= UI COMPONENTS ================= */
 .glass-monitor {
-    background-color: #06070a;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 20px;
-    padding: 12px 14px;
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.60);
+    background-color: rgba(255, 255, 255, 0.028);
+    border: 1px solid rgba(255, 255, 255, 0.068);
+    border-radius: 22px;
+    padding: 14px;
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.50);
 }
 
 window.light-theme .glass-monitor,
-window.light-theme .mode-dock,
 window.light-theme .custom-inline-panel {
-    background-color: #ffffff;
-    border: 1px solid rgba(15, 23, 42, 0.12);
-    box-shadow: 0 8px 20px rgba(15, 23, 42, 0.06);
+    background-color: rgba(255, 255, 255, 0.86);
+    border: 1px solid rgba(15, 23, 42, 0.08);
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.06);
+}
+
+window.light-theme .mode-dock {
+    background-color: rgba(15, 23, 42, 0.055);
+    border: 1px solid rgba(15, 23, 42, 0.06);
+    box-shadow: none;
 }
 
 .cpu-box {
-    background-color: #090a0e;
-    border: 1px solid rgba(255, 255, 255, 0.07);
-    border-radius: 14px;
-    padding: 10px 12px;
+    background-color: rgba(255, 255, 255, 0.030);
+    border: 1px solid rgba(255, 255, 255, 0.065);
+    border-radius: 18px;
+    padding: 12px;
 }
 
 window.light-theme .cpu-box,
@@ -70,7 +76,7 @@ window.light-theme .gpu-bar-text {
 
 window.light-theme .auth-title,
 window.light-theme .cpu-brand {
-    color: #b45309;
+    color: @primary_color;
 }
 
 window.light-theme .dash-value-small,
@@ -84,7 +90,7 @@ window.light-theme .mode-btn {
 }
 
 window.light-theme .mini-core-lbl {
-    color: #b45309;
+    color: @primary_color;
 }
 
 window.light-theme headerbar {
@@ -128,6 +134,14 @@ window.light-theme .mode-btn-active {
     background: linear-gradient(180deg, alpha(@primary_color, 0.28) 0%, alpha(@primary_color, 0.14) 100%);
     border: 1.5px solid @primary_color;
     color: #0f172a;
+    box-shadow: 0 0 12px alpha(@primary_color, 0.30);
+}
+
+window.light-theme .mode-btn:hover {
+    background: linear-gradient(180deg, #ffffff 0%, alpha(@primary_color, 0.12) 100%);
+    border-color: @primary_color;
+    color: #0f172a;
+    box-shadow: 0 0 10px alpha(@primary_color, 0.24);
 }
 
 .color-strip-scroll scrollbar,
@@ -169,10 +183,22 @@ window.light-theme .scroll-fade-bottom {
 }
 
 .power-battery-card {
-    background-color: #090a0e;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 12px;
-    padding: 8px 12px;
+    background-color: rgba(255, 255, 255, 0.030);
+    border: 1px solid rgba(255, 255, 255, 0.065);
+    border-radius: 18px;
+    padding: 10px 12px;
+}
+
+.power-spark-shell {
+    background-color: rgba(255, 255, 255, 0.030);
+    border: 1px solid rgba(255, 255, 255, 0.065);
+    border-radius: 18px;
+    padding: 0;
+}
+
+window.light-theme .power-spark-shell {
+    background-color: rgba(255, 255, 255, 0.86);
+    border: 1px solid rgba(15, 23, 42, 0.08);
 }
 
 window.light-theme .power-battery-card {
@@ -183,22 +209,6 @@ window.light-theme .power-battery-card {
 .boost-pct-badge {
     font-size: 22px;
     font-weight: 800;
-    color: @primary_color;
-}
-
-.custom-collapse-btn {
-    background-image: none;
-    background-color: transparent;
-    border: none;
-    box-shadow: none;
-    padding: 2px 6px;
-    min-height: 22px;
-    color: #94a3b8;
-    font-size: 11px;
-    font-weight: 700;
-}
-
-.custom-collapse-btn:hover {
     color: @primary_color;
 }
 
@@ -253,8 +263,8 @@ window.light-theme .power-battery-card {
 .mini-core {
     background-color: rgba(255, 255, 255, 0.03);
     border: 1px solid @secondary_color;
-    border-radius: 7px;
-    padding: 4px 7px;
+    border-radius: 9px;
+    padding: 6px 12px;
     transition: opacity 0.2s ease, background-color 0.2s ease;
 }
 
@@ -265,14 +275,14 @@ window.light-theme .power-battery-card {
 }
 
 .mini-core-lbl {
-    font-size: 10px;
+    font-size: 11px;
     color: @primary_color;
     font-weight: bold;
     margin-right: 2px;
 }
 
 .mini-core-val {
-    font-size: 11px;
+    font-size: 12px;
     color: #ffffff;
     font-weight: bold;
 }
@@ -291,17 +301,17 @@ window.light-theme .power-battery-card {
 }
 
 .gpu-container {
-    background-color: #090a0e;
-    border: 1px solid rgba(255, 255, 255, 0.07);
-    border-radius: 14px;
-    padding: 8px;
+    background-color: rgba(255, 255, 255, 0.030);
+    border: 1px solid rgba(255, 255, 255, 0.065);
+    border-radius: 18px;
+    padding: 10px;
 }
 
 .gpu-card {
-    background-color: rgba(255, 255, 255, 0.03);
-    border: 1px solid rgba(255, 255, 255, 0.06);
-    border-radius: 12px;
-    padding: 6px 8px;
+    background-color: rgba(255, 255, 255, 0.032);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 14px;
+    padding: 8px;
     min-width: 105px;
 }
 
@@ -371,15 +381,19 @@ window.light-theme .power-battery-card {
 
 /* ================= HEADER BAR & CORNER SETTINGS ================= */
 .top-header-bar {
-    padding: 0 2px 2px 2px;
-    min-height: 30px;
+    padding: 0 2px 0 2px;
+    min-height: 22px;
 }
 
 .app-header-title {
-    font-size: 12px;
+    font-size: 13.5px;
     font-weight: 800;
-    color: @primary_color;
-    letter-spacing: 1.6px;
+    color: #f5f5f7;
+    letter-spacing: 0.9px;
+}
+
+window.light-theme .app-header-title {
+    color: #1d1d1f;
 }
 
 .powered-by-btn {
@@ -404,91 +418,540 @@ window.light-theme .power-battery-card {
 }
 
 .settings-corner-btn {
-    border-radius: 8px;
-    min-width: 26px;
-    min-height: 26px;
-    padding: 3px;
+    border-radius: 9999px;
+    min-width: 22px;
+    min-height: 22px;
+    padding: 2px;
     background-image: none;
     background-color: transparent;
     border: none;
     box-shadow: none;
-    color: #94a3b8;
-    transition: color 0.15s ease;
+    color: rgba(148, 163, 184, 0.78);
+    transition: color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+                opacity 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .settings-corner-btn:hover {
     background-color: transparent;
+    border: none;
+    box-shadow: none;
     color: @primary_color;
 }
 
 .settings-corner-btn image {
-    color: #94a3b8;
-    transition: color 0.15s ease;
+    -gtk-icon-size: 14px;
+    color: rgba(148, 163, 184, 0.78);
+    transition: color 160ms ease;
 }
 
-.settings-corner-btn:hover image {
+.settings-corner-btn:hover image,
+.settings-corner-btn.settings-open image {
     color: @primary_color;
 }
 
-/* ================= MINIMAL FAST 4-MODE DOCK (ZERO-LAG NATIVE CSS) ================= */
-.mode-dock {
-    background-color: #06070a;
+window.light-theme .settings-corner-btn image {
+    color: rgba(71, 85, 105, 0.72);
+}
+
+window.light-theme .settings-corner-btn:hover image,
+window.light-theme .settings-corner-btn.settings-open image {
+    color: @primary_color;
+}
+
+.inline-settings-panel {
+    padding: 8px 12px;
+    background-color: rgba(255, 255, 255, 0.026);
+    border: 1px solid rgba(255, 255, 255, 0.062);
+}
+
+.inline-settings-panel .auth-box,
+.inline-settings-panel .settings-card {
+    padding: 6px 10px;
+    border-radius: 12px;
+    background-color: rgba(255, 255, 255, 0.032);
+    border: 1px solid rgba(255, 255, 255, 0.055);
+    box-shadow: none;
+}
+
+.inline-settings-panel .card-header-label {
+    font-size: 9px;
+    letter-spacing: 0.7px;
+    margin-bottom: 1px;
+}
+
+.inline-settings-panel .settings-row {
+    min-height: 20px;
+    padding: 0;
+}
+
+.inline-settings-panel .settings-hint,
+.inline-settings-panel .auth-sub {
+    font-size: 9.5px;
+    line-height: 1.2;
+}
+
+window.light-theme .inline-settings-panel .auth-box,
+window.light-theme .inline-settings-panel .settings-card {
+    background-color: rgba(15, 23, 42, 0.04);
+    border: 1px solid rgba(15, 23, 42, 0.07);
+}
+
+.mem-bar-mini trough {
+    min-height: 4px;
+    border-radius: 9999px;
+    background-color: rgba(255, 255, 255, 0.12);
+    border: none;
+}
+
+.mem-bar-mini progress {
+    min-height: 4px;
+    border-radius: 9999px;
+    background-color: @primary_color;
+    border: none;
+}
+
+window.light-theme .mem-bar-mini trough {
+    background-color: rgba(15, 23, 42, 0.1);
+}
+
+.inline-settings-tabs {
+    padding: 2px;
+}
+
+.inline-settings-tabs .custom-tab-btn {
+    min-height: 24px;
+    padding: 2px 10px;
+    font-size: 11px;
+}
+
+.inline-settings-close-btn {
+    min-width: 26px;
+    min-height: 26px;
+    padding: 0;
+    border-radius: 9999px;
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    box-shadow: none;
+    transition: background-color 160ms ease, border-color 160ms ease;
+}
+
+.inline-settings-close-btn image {
+    -gtk-icon-size: 12px;
+    color: rgba(229, 229, 234, 0.85);
+}
+
+.inline-settings-close-btn:hover {
+    background-color: rgba(239, 68, 68, 0.22);
+    border-color: rgba(239, 68, 68, 0.45);
+}
+
+.inline-settings-close-btn:hover image {
+    color: #fca5a5;
+}
+
+window.light-theme .inline-settings-close-btn {
+    background-color: rgba(15, 23, 42, 0.07);
+    border-color: rgba(15, 23, 42, 0.1);
+}
+
+window.light-theme .inline-settings-close-btn image {
+    color: #334155;
+}
+
+window.light-theme .inline-settings-close-btn:hover {
+    background-color: rgba(239, 68, 68, 0.16);
+    border-color: rgba(239, 68, 68, 0.35);
+}
+
+window.light-theme .inline-settings-close-btn:hover image {
+    color: #dc2626;
+}
+
+/* ================= APPLE HEADER BADGE & LIVE PILL ================= */
+.apple-brand-badge {
+    background-color: @primary_color;
+    color: #ffffff;
+    border-radius: 9px;
+    min-width: 28px;
+    min-height: 28px;
+    font-size: 13px;
+    font-weight: 800;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.28);
+}
+
+.apple-live-pill {
+    background-color: rgba(255, 255, 255, 0.07);
     border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 9999px;
+    padding: 3px 10px;
+}
+
+window.light-theme .apple-live-pill {
+    background-color: rgba(15, 23, 42, 0.06);
+    border-color: rgba(15, 23, 42, 0.08);
+}
+
+.apple-live-dot {
+    background-color: #30d158;
+    border-radius: 9999px;
+    min-width: 6px;
+    min-height: 6px;
+}
+
+.apple-live-lbl {
+    font-size: 11px;
+    font-weight: 600;
+    color: #e5e5ea;
+}
+
+window.light-theme .apple-live-lbl {
+    color: #1d1d1f;
+}
+
+/* ================= APPLE BENTO TELEMETRY ================= */
+.bento-label {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: rgba(245, 245, 247, 0.56);
+}
+
+window.light-theme .bento-label {
+    color: rgba(29, 29, 31, 0.58);
+}
+
+.bento-hero {
+    font-size: 26px;
+    font-weight: 600;
+    color: #f5f5f7;
+    letter-spacing: -0.4px;
+}
+
+window.light-theme .bento-hero {
+    color: #1d1d1f;
+}
+
+.bento-sub {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: rgba(245, 245, 247, 0.58);
+}
+
+window.light-theme .bento-sub {
+    color: rgba(29, 29, 31, 0.58);
+}
+
+.bento-pill {
+    background-color: rgba(255, 255, 255, 0.08);
+    border-radius: 9999px;
+    padding: 2px 9px;
+    font-size: 11px;
+    font-weight: 500;
+    color: rgba(245, 245, 247, 0.78);
+}
+
+window.light-theme .bento-pill {
+    background-color: rgba(15, 23, 42, 0.07);
+    color: rgba(29, 29, 31, 0.78);
+}
+
+.core-vbar {
+    min-width: 14px;
+    min-height: 36px;
+}
+
+.core-vbar trough {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.07);
+    border: none;
+    border-radius: 6px;
+    min-width: 14px;
+    min-height: 36px;
+}
+
+window.light-theme .core-vbar trough {
+    background-color: rgba(15, 23, 42, 0.08);
+}
+
+.core-vbar progress {
+    background-image: none;
+    background-color: @primary_color;
+    border: none;
+    border-radius: 6px;
+    min-width: 14px;
+    min-height: 0;
+}
+
+.core-vbar.gpu-bar-zero progress {
+    opacity: 0;
+    background-color: transparent;
+}
+
+.core-idx {
+    font-size: 10px;
+    font-weight: 500;
+    color: rgba(245, 245, 247, 0.48);
+}
+
+window.light-theme .core-idx {
+    color: rgba(29, 29, 31, 0.48);
+}
+
+.gpu-hbar trough {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.10);
+    border: none;
+    border-radius: 9999px;
+    min-height: 6px;
+}
+
+window.light-theme .gpu-hbar trough {
+    background-color: rgba(15, 23, 42, 0.10);
+}
+
+.gpu-hbar progress {
+    background-image: none;
+    background-color: @primary_color;
+    border: none;
+    border-radius: 9999px;
+    min-height: 6px;
+}
+
+.gpu-hbar.gpu-bar-zero progress {
+    opacity: 0;
+    background-color: transparent;
+}
+
+.gpu-hbar-name {
+    font-size: 12px;
+    font-weight: 500;
+    color: #f5f5f7;
+}
+
+window.light-theme .gpu-hbar-name {
+    color: #1d1d1f;
+}
+
+.gpu-hbar-pct {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: rgba(245, 245, 247, 0.62);
+}
+
+.gpu-hbar-meta {
+    font-size: 10px;
+    font-weight: 500;
+    color: rgba(245, 245, 247, 0.46);
+}
+
+window.light-theme .gpu-hbar-meta {
+    color: rgba(29, 29, 31, 0.50);
+}
+
+window.light-theme .gpu-hbar-pct {
+    color: rgba(29, 29, 31, 0.62);
+}
+
+.customize-btn {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.055);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 14px;
+    color: #f5f5f7;
+    font-size: 13px;
+    font-weight: 600;
+    padding: 9px 16px;
+    transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+                border-color 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.customize-btn:hover {
+    background-color: rgba(255, 255, 255, 0.11);
+    border-color: rgba(255, 255, 255, 0.18);
+}
+
+window.light-theme .customize-btn {
+    background-color: rgba(255, 255, 255, 0.85);
+    border-color: rgba(15, 23, 42, 0.10);
+    color: #1d1d1f;
+}
+
+/* ================= UNIFIED 5-BUTTON 3D SEGMENTED DOCK ================= */
+.mode-dock {
+    background-color: rgba(255, 255, 255, 0.030);
+    border: 1px solid rgba(255, 255, 255, 0.068);
     border-radius: 16px;
-    padding: 7px;
-    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.55);
+    padding: 5px;
+    box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.25);
 }
 
 .mode-btn {
-    min-height: 40px;
-    background: linear-gradient(180deg, #14171f 0%, #0d0f15 100%);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-top-color: rgba(255, 255, 255, 0.14);
-    border-radius: 11px;
-    color: #cbd5e1;
-    font-weight: 700;
-    font-size: 13px;
-    padding: 5px 12px;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.4);
-    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease, box-shadow 0.12s ease;
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.068);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 12px;
+    color: rgba(245, 245, 247, 0.84);
+    font-weight: 600;
+    font-size: 13.5px;
+    letter-spacing: 0px;
+    padding: 9px 14px;
+    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.26);
+    transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+                border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+                color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+                box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .mode-btn:hover {
-    background: linear-gradient(180deg, #1a1f2a 0%, #12151d 100%);
+    background-color: rgba(255, 255, 255, 0.115);
     color: #ffffff;
-    border-color: @primary_color;
-    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45), 0 0 10px @secondary_color;
+    border-color: rgba(255, 255, 255, 0.19);
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.34);
 }
 
 .mode-btn:active {
-    background: #0b0d12;
-    box-shadow: inset 0 2px 5px rgba(0, 0, 0, 0.55);
+    background-color: rgba(255, 255, 255, 0.09);
+    box-shadow: inset 0 1px 4px rgba(0, 0, 0, 0.38);
 }
 
 .mode-btn-active {
-    background: linear-gradient(180deg, alpha(@primary_color, 0.24) 0%, alpha(@primary_color, 0.10) 100%);
+    background-image: none;
+    background-color: alpha(@primary_color, 0.14);
     border: 1.5px solid @primary_color;
-    color: #ffffff;
-    box-shadow: 0 0 14px @secondary_color;
+    color: #f5f5f7;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.50),
+                0 0 14px alpha(@primary_color, 0.32);
 }
 
 .mode-btn-active:hover {
-    border-color: #ffffff;
-    box-shadow: 0 0 18px @secondary_color;
+    background-color: alpha(@primary_color, 0.19);
+    border-color: @primary_color;
+    color: #ffffff;
+    box-shadow: 0 7px 20px rgba(0, 0, 0, 0.54),
+                0 0 18px alpha(@primary_color, 0.40);
+}
+
+.mode-btn-custom-open {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.095);
+    border: 1px solid alpha(@primary_color, 0.38);
+    color: #f5f5f7;
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.32);
+}
+
+window.light-theme .mode-btn-custom-open {
+    background-color: rgba(255, 255, 255, 0.80);
+    border: 1px solid alpha(@primary_color, 0.40);
+    color: #1d1d1f;
+}
+
+.mode-btn-big {
+    font-size: 14.5px;
+}
+
+.mode-btn-compact {
+    padding: 6px 14px;
+    font-size: 13px;
+    border-radius: 12px;
 }
 
 .custom-inline-panel {
-    background-color: #06070a;
-    border: 1px solid rgba(255, 255, 255, 0.08);
+    background-color: rgba(255, 255, 255, 0.028);
+    border: 1px solid rgba(255, 255, 255, 0.065);
+    border-top: 2px solid alpha(@primary_color, 0.55);
     border-radius: 16px;
-    padding: 3px 8px;
-    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.55);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.48);
+}
+
+.custom-inline-panel-content {
+    padding: 8px 10px;
+}
+
+.custom-action-header {
+    margin-bottom: 4px;
+}
+
+.custom-hdr-dd > button {
+    min-height: 28px;
+    padding: 3px 12px;
+    border-radius: 9999px;
+    font-size: 12px;
+    font-weight: 500;
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+}
+
+.custom-hdr-btn {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.068);
+    border: 1px solid rgba(255, 255, 255, 0.10);
+    border-radius: 9999px;
+    min-height: 28px;
+    padding: 3px 13px;
+    font-size: 12px;
+    font-weight: 600;
+    color: rgba(245, 245, 247, 0.90);
+    transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+                border-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.custom-hdr-btn:hover {
+    background-color: rgba(255, 255, 255, 0.12);
+    border-color: rgba(255, 255, 255, 0.20);
+}
+
+.custom-hdr-icon {
+    background-image: none;
+    background-color: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 9999px;
+    min-width: 28px;
+    min-height: 28px;
+    padding: 0;
+    color: rgba(245, 245, 247, 0.80);
+    transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+                border-color 160ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.custom-hdr-icon:hover {
+    background-color: rgba(255, 255, 255, 0.12);
+    border-color: alpha(@primary_color, 0.50);
+    color: #ffffff;
+}
+
+.custom-hdr-apply {
+    background-image: none;
+    background-color: @primary_color;
+    border: none;
+    border-radius: 9999px;
+    min-height: 28px;
+    padding: 3px 16px;
+    font-size: 12px;
+    font-weight: 700;
+    color: #0b0c0e;
+    box-shadow: 0 2px 10px alpha(@primary_color, 0.32);
+    transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1),
+                box-shadow 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.custom-hdr-apply:hover {
+    background-color: shade(@primary_color, 1.12);
+    box-shadow: 0 4px 14px alpha(@primary_color, 0.45);
+}
+
+window.light-theme .custom-hdr-dd > button,
+window.light-theme .custom-hdr-btn,
+window.light-theme .custom-hdr-icon {
+    background-color: rgba(15, 23, 42, 0.06);
+    border-color: rgba(15, 23, 42, 0.10);
+    color: #1d1d1f;
 }
 
 .custom-col-card {
-    background-color: #090a0e;
-    border: 1px solid rgba(255, 255, 255, 0.06);
-    border-radius: 12px;
+    background-color: rgba(255, 255, 255, 0.038);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 14px;
     padding: 8px 12px;
 }
 
@@ -591,22 +1054,23 @@ window.light-theme .power-battery-card {
 
 .theme-section-container {
     border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 12px;
+    border-radius: 16px;
     padding: 12px 14px;
-    background-color: #0e1015;
+    background-color: rgba(255, 255, 255, 0.042);
 }
 
 .settings-win {
-    background-color: #07080b;
+    background-image: linear-gradient(155deg, #1b1b1f 0%, #141416 48%, #101012 100%);
+    background-color: #141416;
     border: 1px solid rgba(255, 255, 255, 0.10);
 }
 
 /* ================= SETTINGS & DIALOGS ================= */
 .settings-panel-box {
-    background-color: rgba(9,10,12,0.96);
+    background-color: rgba(8,13,18,0.97);
     border: 1px solid @secondary_color;
     border-radius: 24px;
-    box-shadow: 0 15px 40px rgba(0,0,0,0.7);
+    box-shadow: 0 15px 40px rgba(0,0,0,0.7), 0 0 32px rgba(45, 212, 191, 0.08);
 }
 
 .toggle-arrow {
@@ -632,40 +1096,44 @@ window.light-theme .power-battery-card {
 .boost-btn-style {
     background-image: none;
     background-color: @primary_color;
-    color: #000000;
-    font-weight: bold;
+    color: #ffffff;
+    font-weight: 600;
     border: none;
-    border-radius: 8px;
+    border-radius: 9999px;
     padding: 8px 20px;
-    transition: background-color 0.2s ease, box-shadow 0.2s ease;
+    transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+                box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1),
+                opacity 160ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .boost-btn-style:hover {
-    background-color: #ffffff;
-    color: #000000;
-    box-shadow: 0 0 20px @primary_color, 0 0 8px @primary_color;
+    background-color: shade(@primary_color, 1.12);
+    color: #ffffff;
+    box-shadow: 0 4px 14px alpha(@primary_color, 0.38);
 }
 
 .git-btn {
     background-image: none;
-    background-color: rgba(255,255,255,0.05);
-    color: #ffffff;
-    border: 1px solid rgba(255,255,255,0.12);
-    border-radius: 12px;
-    font-weight: bold;
-    padding: 8px 20px;
-    transition: background-color 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
-    font-size: 13px;
+    background-color: rgba(255,255,255,0.068);
+    color: #f5f5f7;
+    border: 1px solid rgba(255,255,255,0.11);
+    border-radius: 9999px;
+    font-weight: 600;
+    padding: 7px 18px;
+    transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+                border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+                box-shadow 200ms cubic-bezier(0.22, 1, 0.36, 1);
+    font-size: 12.5px;
 }
 
 .git-btn:hover {
-    background-color: rgba(255,255,255,0.12);
-    border-color: @primary_color;
-    box-shadow: 0 0 15px @secondary_color;
+    background-color: rgba(255,255,255,0.11);
+    border-color: alpha(@primary_color, 0.78);
+    box-shadow: 0 0 12px @secondary_color;
 }
 
 .auth-win {
-    background-color: #08090c;
+    background-color: #080d12;
     border: 1px solid @secondary_color;
     border-radius: 24px;
 }
@@ -791,7 +1259,7 @@ window.light-theme .countdown-bar trough {
 
 .custom-inline-panel-active {
     border: 1.5px solid @primary_color;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45), 0 0 18px @secondary_color;
+    box-shadow: 0 8px 26px rgba(0, 0, 0, 0.48), 0 0 22px alpha(@primary_color, 0.34), 0 0 52px alpha(@primary_color, 0.12);
 }
 
 .custom-active-badge {
@@ -803,6 +1271,36 @@ window.light-theme .countdown-bar trough {
     font-size: 10px;
     font-weight: 800;
     letter-spacing: 0.6px;
+}
+
+.custom-collapse-btn {
+    min-width: 28px;
+    min-height: 28px;
+    padding: 4px;
+    background-image: none;
+    background-color: alpha(@primary_color, 0.10);
+    border: 1px solid alpha(@primary_color, 0.34);
+    border-radius: 9999px;
+    color: @primary_color;
+    box-shadow: none;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.custom-collapse-btn:hover {
+    background-color: alpha(@primary_color, 0.22);
+    border-color: @primary_color;
+    color: #ffffff;
+    box-shadow: 0 0 10px alpha(@primary_color, 0.24);
+}
+
+.custom-collapse-btn:active {
+    background-color: alpha(@primary_color, 0.16);
+}
+
+window.light-theme .custom-collapse-btn {
+    background-color: alpha(@primary_color, 0.12);
+    border-color: alpha(@primary_color, 0.42);
+    color: #0f172a;
 }
 
 /* ================= COHESIVE CONTROLS (CUSTOM SETUP) ================= */
@@ -947,107 +1445,112 @@ scrollbar slider:hover {
     background-color: @primary_color;
 }
 
-/* ================= MODERN CUSTOM SETUP TABS & AXIOM CONTROLS ================= */
+/* ================= APPLE-STYLE CUSTOM SETUP TABS & TILES ================= */
 .custom-tabs-bar {
-    background-color: rgba(255, 255, 255, 0.035);
-    border: 1px solid rgba(255, 255, 255, 0.07);
-    border-radius: 12px;
-    padding: 2px;
-    margin-top: 1px;
+    background-color: rgba(255, 255, 255, 0.06);
+    border: none;
+    border-radius: 9999px;
+    padding: 3px;
+    margin-top: 2px;
+}
+
+window.light-theme .custom-tabs-bar {
+    background-color: rgba(15, 23, 42, 0.06);
 }
 
 .custom-tab-btn {
     background-image: none;
     background-color: transparent;
-    color: #8b95a5;
-    border: 1px solid transparent;
-    border-radius: 9px;
-    padding: 3px 10px;
-    min-height: 20px;
+    color: rgba(245, 245, 247, 0.62);
+    border: none;
+    border-radius: 9999px;
+    padding: 5px 14px;
+    min-height: 22px;
     font-size: 12px;
-    font-weight: 700;
-    letter-spacing: 0.2px;
-    transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease, box-shadow 0.2s ease;
+    font-weight: 500;
+    letter-spacing: 0px;
+    transition: background-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+                color 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .custom-tab-btn:hover {
-    color: #e2e8f0;
-    border-color: rgba(255, 255, 255, 0.10);
-    background-color: rgba(255, 255, 255, 0.055);
+    color: #ffffff;
+    background-color: rgba(255, 255, 255, 0.07);
 }
 
 .custom-tab-active {
-    background-color: alpha(@primary_color, 0.16);
-    color: @primary_color;
-    border-color: alpha(@primary_color, 0.55);
-    box-shadow: 0 0 12px alpha(@secondary_color, 0.55), inset 0 0 12px alpha(@primary_color, 0.08);
+    background-color: rgba(255, 255, 255, 0.16);
+    color: #ffffff;
+    font-weight: 600;
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
 }
 
 .custom-tab-active:hover {
-    background-color: alpha(@primary_color, 0.22);
-    color: @primary_color;
-    border-color: @primary_color;
+    background-color: rgba(255, 255, 255, 0.20);
+    color: #ffffff;
+}
+
+window.light-theme .custom-tab-btn {
+    color: rgba(29, 29, 31, 0.62);
+}
+
+window.light-theme .custom-tab-active {
+    background-color: #ffffff;
+    color: #1d1d1f;
+    box-shadow: 0 1px 4px rgba(15, 23, 42, 0.10);
 }
 
 .custom-tab-desc {
-    color: #7c8a99;
-    font-size: 10px;
-    font-weight: 500;
+    color: rgba(245, 245, 247, 0.48);
+    font-size: 11px;
+    font-weight: 400;
     margin: 0 4px;
 }
 
 .custom-risk-note {
-    color: #64748b;
-    font-size: 10px;
+    color: rgba(245, 245, 247, 0.42);
+    font-size: 10.5px;
     font-weight: 400;
-    letter-spacing: 0.1px;
-}
-
-.custom-collapse-btn {
-    background-image: none;
-    background-color: rgba(255, 255, 255, 0.04);
-    color: #94a3b8;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 7px;
-    min-width: 22px;
-    min-height: 22px;
-    padding: 0;
-    font-size: 11px;
-}
-
-.custom-collapse-btn:hover {
-    color: #ffffff;
-    border-color: @primary_color;
-    background-color: rgba(255, 255, 255, 0.08);
+    letter-spacing: 0px;
 }
 
 .axiom-control-tile {
-    background-color: rgba(255, 255, 255, 0.035);
+    background-color: rgba(255, 255, 255, 0.042);
     border: 1px solid rgba(255, 255, 255, 0.07);
-    border-radius: 9px;
-    padding: 3px 8px 2px 8px;
-    transition: border-color 0.15s ease, background-color 0.15s ease;
+    border-radius: 12px;
+    padding: 8px 12px;
+    transition: border-color 180ms cubic-bezier(0.22, 1, 0.36, 1),
+                background-color 180ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .axiom-control-tile:hover {
-    border-color: alpha(@primary_color, 0.42);
-    background-color: rgba(255, 255, 255, 0.05);
+    border-color: rgba(255, 255, 255, 0.16);
+    background-color: rgba(255, 255, 255, 0.065);
+}
+
+window.light-theme .axiom-control-tile {
+    background-color: rgba(255, 255, 255, 0.85);
+    border-color: rgba(15, 23, 42, 0.07);
 }
 
 .axiom-control-title {
-    color: #cbd5e1;
-    font-size: 11px;
-    font-weight: 600;
-    letter-spacing: 0.1px;
+    color: rgba(245, 245, 247, 0.82);
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: 0px;
+}
+
+window.light-theme .axiom-control-title {
+    color: rgba(29, 29, 31, 0.85);
 }
 
 .axiom-value-badge {
     color: @primary_color;
-    background-color: alpha(@primary_color, 0.12);
-    border-radius: 5px;
-    padding: 1px 5px;
-    font-size: 11px;
-    font-weight: 700;
+    background-color: transparent;
+    border-radius: 0;
+    padding: 0;
+    font-size: 12px;
+    font-weight: 600;
 }
 
 .axiom-info-value {
@@ -1309,5 +1812,55 @@ window.light-theme .usage-not-running {
 
 window.light-theme .usage-action-status,
 window.light-theme .ppd-warning {
-    color: #b45309;
+    color: @primary_color;
+}
+
+
+/* ================= COMPACT HEIGHT MODE ================= */
+.compact-height .glass-monitor {
+    padding: 8px 10px;
+}
+
+.compact-height .cpu-box,
+.compact-height .gpu-container {
+    padding: 6px 8px;
+}
+
+.compact-height .cores-wrapper {
+    padding: 3px;
+}
+
+.compact-height .mini-core {
+    padding: 3px 7px;
+    border-radius: 7px;
+}
+
+.compact-height .mini-core-lbl,
+.compact-height .mini-core-val {
+    font-size: 10px;
+}
+
+.compact-height .power-battery-card {
+    padding: 5px 8px;
+}
+
+.compact-height .gpu-card {
+    padding: 4px 6px;
+}
+
+.compact-height .gpu-bar-overlay {
+    min-height: 64px;
+    margin: 2px;
+}
+
+.compact-height .boost-btn-style {
+    padding: 6px 14px;
+}
+
+.compact-height .mode-btn-big {
+    font-size: 14px;
+}
+
+.compact-height .custom-inline-panel-content {
+    padding: 2px 6px;
 }

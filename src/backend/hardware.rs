@@ -730,6 +730,8 @@ fn detect_active_power_daemons() -> Vec<String> {
         ("power-profiles-daemon", "power-profiles-daemon"),
         ("tuned", "tuned"),
         ("tlp", "tlp"),
+        ("auto-cpufreq", "auto-cpufreq"),
+        ("system76-power", "system76-power"),
     ];
     let mut active = Vec::new();
     for (unit, label) in candidates {

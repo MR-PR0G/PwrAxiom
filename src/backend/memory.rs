@@ -2,6 +2,10 @@ use std::fs;
 
 use crate::backend::executor::{execute_privileged, execute_with_sudo, ExecError};
 
+/// Maximum pending dirty + writeback MB before we refuse cache drops so we
+/// never risk stalling Btrfs/HDD/USB writes.
+pub const MAX_SAFE_DIRTY_MB: f64 = 256.0;
+
 #[derive(Debug, Clone, Default)]
 pub struct MemoryStats {
     pub total_mb: f64,
@@ -10,8 +14,12 @@ pub struct MemoryStats {
     pub buffers_mb: f64,
     pub cached_mb: f64,
     pub reclaimable_mb: f64,
+    pub dirty_mb: f64,
+    pub writeback_mb: f64,
     pub swap_total_mb: f64,
     pub swap_free_mb: f64,
+    pub psi_some_avg10: Option<f64>,
+    pub fuse_mount_count: usize,
 }
 
 impl MemoryStats {
@@ -23,28 +31,81 @@ impl MemoryStats {
         (self.buffers_mb + self.cached_mb + self.reclaimable_mb).max(0.0)
     }
 
-    pub fn read() -> Self {
+    pub fn dirty_pending_mb(&self) -> f64 {
+        (self.dirty_mb + self.writeback_mb).max(0.0)
+    }
+
+    pub fn swap_used_mb(&self) -> f64 {
+        (self.swap_total_mb - self.swap_free_mb).max(0.0)
+    }
+
+    pub fn parse_meminfo(content: &str) -> Self {
         let mut s = Self::default();
-        if let Ok(content) = fs::read_to_string("/proc/meminfo") {
-            for line in content.lines() {
-                let parts: Vec<&str> = line.split_whitespace().collect();
-                if parts.len() < 2 {
-                    continue;
-                }
-                let mb = parts[1].parse::<f64>().unwrap_or(0.0) / 1024.0;
-                match parts[0] {
-                    "MemTotal:" => s.total_mb = mb,
-                    "MemFree:" => s.free_mb = mb,
-                    "MemAvailable:" => s.available_mb = mb,
-                    "Buffers:" => s.buffers_mb = mb,
-                    "Cached:" => s.cached_mb = mb,
-                    "SReclaimable:" => s.reclaimable_mb = mb,
-                    "SwapTotal:" => s.swap_total_mb = mb,
-                    "SwapFree:" => s.swap_free_mb = mb,
-                    _ => {}
+        for line in content.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(key) = parts.next() else {
+                continue;
+            };
+            let Some(raw) = parts.next() else {
+                continue;
+            };
+            let mb = raw.parse::<f64>().unwrap_or(0.0) / 1024.0;
+            match key {
+                "MemTotal:" => s.total_mb = mb,
+                "MemFree:" => s.free_mb = mb,
+                "MemAvailable:" => s.available_mb = mb,
+                "Buffers:" => s.buffers_mb = mb,
+                "Cached:" => s.cached_mb = mb,
+                "SReclaimable:" => s.reclaimable_mb = mb,
+                "Dirty:" => s.dirty_mb = mb,
+                "Writeback:" => s.writeback_mb = mb,
+                "SwapTotal:" => s.swap_total_mb = mb,
+                "SwapFree:" => s.swap_free_mb = mb,
+                _ => {}
+            }
+        }
+        s
+    }
+
+    pub fn parse_psi_some_avg10(content: &str) -> Option<f64> {
+        for line in content.lines() {
+            if line.starts_with("some ") {
+                for tok in line.split_whitespace() {
+                    if let Some(val) = tok.strip_prefix("avg10=") {
+                        return val.parse::<f64>().ok();
+                    }
                 }
             }
         }
+        None
+    }
+
+    pub fn count_fuse_or_net_mounts(mounts_content: &str) -> usize {
+        mounts_content
+            .lines()
+            .filter(|line| {
+                let mut cols = line.split_whitespace();
+                let _src = cols.next();
+                let _dst = cols.next();
+                let Some(fstype) = cols.next() else {
+                    return false;
+                };
+                fstype.starts_with("fuse.")
+                    || matches!(fstype, "fuse" | "nfs" | "nfs4" | "cifs" | "smbfs" | "sshfs")
+            })
+            .count()
+    }
+
+    pub fn read() -> Self {
+        let mut s = fs::read_to_string("/proc/meminfo")
+            .map(|c| Self::parse_meminfo(&c))
+            .unwrap_or_default();
+        s.psi_some_avg10 = fs::read_to_string("/proc/pressure/memory")
+            .ok()
+            .and_then(|c| Self::parse_psi_some_avg10(&c));
+        s.fuse_mount_count = fs::read_to_string("/proc/mounts")
+            .map(|c| Self::count_fuse_or_net_mounts(&c))
+            .unwrap_or(0);
         s
     }
 }
@@ -55,6 +116,9 @@ pub struct BoostReport {
     pub after_used_mb: f64,
     pub before_cache_mb: f64,
     pub after_cache_mb: f64,
+    pub before_available_mb: f64,
+    pub after_available_mb: f64,
+    pub skipped_sync_for_safety: bool,
 }
 
 impl BoostReport {
@@ -67,31 +131,68 @@ impl BoostReport {
     }
 
     pub fn summary(&self) -> String {
+        let sync_note = if self.skipped_sync_for_safety {
+            "Global sync was skipped to avoid stalling FUSE/remote or Btrfs mounts."
+        } else {
+            "Only clean unreferenced caches were released; active apps were not touched."
+        };
         format!(
-            "Safe cache cleanup completed.\n\n• Active Used: {:.0} MB → {:.0} MB (freed {:.0} MB)\n• Page/Slab Cache: {:.0} MB → {:.0} MB (reclaimed {:.0} MB)\n\nNote: Running user applications were NOT closed.",
-            self.before_used_mb,
-            self.after_used_mb,
-            self.freed_used_mb(),
+            "Safe cache cleanup completed.\n\n• Available: {:.0} MB → {:.0} MB\n• Page/Slab Cache: {:.0} MB → {:.0} MB (reclaimed {:.0} MB)\n\n{}",
+            self.before_available_mb,
+            self.after_available_mb,
             self.before_cache_mb,
             self.after_cache_mb,
-            self.freed_cache_mb()
+            self.freed_cache_mb(),
+            sync_note
         )
     }
 }
 
-/// Performs Stage 1: safe, non-destructive memory cleanup:
-/// flushes dirty pages (`sync`), drops pagecache/dentries/inodes (`drop_caches=3`),
-/// and compacts fragmented pages (`compact_memory=1`).
-pub fn run_safe_boost(sudo_password: Option<&str>) -> Result<BoostReport, ExecError> {
+fn check_dirty_safety(stats: &MemoryStats) -> Result<(), ExecError> {
+    let dirty = stats.dirty_pending_mb();
+    if dirty > MAX_SAFE_DIRTY_MB {
+        return Err(ExecError::Failed(format!(
+            "Skipped to protect system stability: {:.0} MB of dirty disk writes are pending (limit {:.0} MB). Try again in a few seconds.",
+            dirty, MAX_SAFE_DIRTY_MB
+        )));
+    }
+    Ok(())
+}
+
+/// Builds a non-blocking, idle-priority `drop_caches` command for a single
+/// safe level (`"1"` = clean pagecache only, `"2"` = reclaimable dentries/inodes).
+/// Intentionally NEVER runs:
+/// - global `sync` (blocks in uninterruptible D-state on FUSE/network/Btrfs mounts)
+/// - `swapoff -a && swapon -a` (causes severe thrashing / OOM lockups)
+/// - `compact_memory=1` (stalls interactive desktop compositors)
+/// - `drop_caches=3` (double full-scan under heavy Btrfs metadata)
+pub fn build_drop_caches_script(level: u8) -> String {
+    let lvl = match level {
+        2 => 2,
+        _ => 1,
+    };
+    format!(
+        "if command -v ionice >/dev/null 2>&1; then \
+            timeout 10 ionice -c3 nice -n 19 sh -c 'echo {lvl} > /proc/sys/vm/drop_caches'; \
+         elif command -v nice >/dev/null 2>&1; then \
+            timeout 10 nice -n 19 sh -c 'echo {lvl} > /proc/sys/vm/drop_caches'; \
+         else \
+            timeout 10 sh -c 'echo {lvl} > /proc/sys/vm/drop_caches'; \
+         fi"
+    )
+}
+
+fn run_cache_level(level: u8, sudo_password: Option<&str>) -> Result<BoostReport, ExecError> {
     let before = MemoryStats::read();
-    let script = "sync && echo 3 > /proc/sys/vm/drop_caches && if [ -w /proc/sys/vm/compact_memory ]; then echo 1 > /proc/sys/vm/compact_memory; fi; true";
+    check_dirty_safety(&before)?;
+    let script = build_drop_caches_script(level);
 
     match sudo_password {
         Some(pwd) => {
-            execute_with_sudo(pwd, script)?;
+            execute_with_sudo(pwd, &script)?;
         }
         None => {
-            execute_privileged(script)?;
+            execute_privileged(&script)?;
         }
     }
 
@@ -101,37 +202,83 @@ pub fn run_safe_boost(sudo_password: Option<&str>) -> Result<BoostReport, ExecEr
         after_used_mb: after.used_mb(),
         before_cache_mb: before.estimated_reclaimable_mb(),
         after_cache_mb: after.estimated_reclaimable_mb(),
+        before_available_mb: before.available_mb,
+        after_available_mb: after.available_mb,
+        skipped_sync_for_safety: before.fuse_mount_count > 0,
     })
 }
 
-/// Performs Stage 2 (Aggressive / Deep Clean):
-/// drops caches, compacts memory, shrinks slab/page cache via `drop_caches=3` twice,
-/// and safely flushes swap only when enough free RAM exists so the system cannot OOM.
+/// Performs Stage 1: safe, non-blocking clean pagecache release (`drop_caches=1`)
+/// at idle I/O and CPU priority without calling global `sync`.
+pub fn run_safe_boost(sudo_password: Option<&str>) -> Result<BoostReport, ExecError> {
+    run_cache_level(1, sudo_password)
+}
+
+/// Performs Stage 2: safe dentry/inode slab cache release (`drop_caches=2`)
+/// separately from pagecache so large Btrfs/FUSE desktop systems never freeze.
 pub fn run_deep_boost(sudo_password: Option<&str>) -> Result<BoostReport, ExecError> {
-    let before = MemoryStats::read();
-    let swap_used_mb = (before.swap_total_mb - before.swap_free_mb).max(0.0);
-    let can_flush_swap = swap_used_mb > 1.0 && before.available_mb > swap_used_mb * 1.3;
+    run_cache_level(2, sudo_password)
+}
 
-    let script = if can_flush_swap {
-        "sync && echo 3 > /proc/sys/vm/drop_caches && ( [ -w /proc/sys/vm/compact_memory ] && echo 1 > /proc/sys/vm/compact_memory || true ) && swapoff -a && swapon -a && echo 3 > /proc/sys/vm/drop_caches; true"
-    } else {
-        "sync && echo 3 > /proc/sys/vm/drop_caches && ( [ -w /proc/sys/vm/compact_memory ] && echo 1 > /proc/sys/vm/compact_memory || true ) && sleep 0.3 && echo 3 > /proc/sys/vm/drop_caches; true"
-    };
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    match sudo_password {
-        Some(pwd) => {
-            execute_with_sudo(pwd, script)?;
-        }
-        None => {
-            execute_privileged(script)?;
+    #[test]
+    fn parses_meminfo_dirty_and_swap() {
+        let sample = "\
+MemTotal:       16384000 kB
+MemFree:         4096000 kB
+MemAvailable:   10240000 kB
+Buffers:           65536 kB
+Cached:          4096000 kB
+SReclaimable:     524288 kB
+Dirty:             10240 kB
+Writeback:          2048 kB
+SwapTotal:       8192000 kB
+SwapFree:        7168000 kB
+";
+        let s = MemoryStats::parse_meminfo(sample);
+        assert!((s.dirty_pending_mb() - 12.0).abs() < 0.1);
+        assert!((s.swap_used_mb() - 1000.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn counts_fuse_and_network_mounts() {
+        let sample = "\
+/dev/nvme0n1p2 / btrfs rw 0 0
+capy-drive /home/u/.capy/drive/a fuse.capydrive rw 0 0
+gvfsd-fuse /run/user/1000/gvfs fuse.gvfsd-fuse rw 0 0
+server:/export /mnt/data nfs4 rw 0 0
+tmpfs /tmp tmpfs rw 0 0
+";
+        assert_eq!(MemoryStats::count_fuse_or_net_mounts(sample), 3);
+    }
+
+    #[test]
+    fn scripts_never_call_sync_swapoff_or_compact_memory() {
+        for lvl in [1u8, 2u8] {
+            let script = build_drop_caches_script(lvl);
+            assert!(!script.contains("sync"));
+            assert!(!script.contains("swapoff"));
+            assert!(!script.contains("compact_memory"));
+            assert!(script.contains(&format!("echo {lvl} > /proc/sys/vm/drop_caches")));
+            assert!(script.contains("ionice -c3"));
         }
     }
 
-    let after = MemoryStats::read();
-    Ok(BoostReport {
-        before_used_mb: before.used_mb(),
-        after_used_mb: after.used_mb(),
-        before_cache_mb: before.estimated_reclaimable_mb(),
-        after_cache_mb: after.estimated_reclaimable_mb(),
-    })
+    #[test]
+    fn parses_psi_memory_pressure() {
+        let sample = "some avg10=1.25 avg60=0.40 avg300=0.10 total=99\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
+        assert_eq!(MemoryStats::parse_psi_some_avg10(sample), Some(1.25));
+    }
+
+    #[test]
+    fn refuses_high_dirty_pending_writes() {
+        let mut s = MemoryStats::default();
+        s.dirty_mb = 300.0;
+        assert!(check_dirty_safety(&s).is_err());
+        s.dirty_mb = 12.0;
+        assert!(check_dirty_safety(&s).is_ok());
+    }
 }

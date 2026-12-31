@@ -39,8 +39,8 @@ pub struct ThemeColor {
 }
 
 pub const THEME_COLORS: [ThemeColor; 12] = [
+    ThemeColor { name: "Axiom Teal", color: "#2dd4bf" },
     ThemeColor { name: "Amber", color: "#ffaa00" },
-    ThemeColor { name: "Cyan Spark", color: "#00e5ff" },
     ThemeColor { name: "Emerald", color: "#00ff99" },
     ThemeColor { name: "Crimson Blaze", color: "#ff3366" },
     ThemeColor { name: "Amethyst", color: "#b030ff" },
@@ -73,7 +73,7 @@ pub fn apply_theme(base_color: &str) {
     let color = if config::is_valid_hex_color(base_color) {
         base_color.trim()
     } else {
-        "#ffaa00"
+        config::DEFAULT_THEME_COLOR
     };
 
     let (r, g, b) = config::parse_hex_rgb(color);
@@ -527,12 +527,15 @@ fn open_errors_popup(parent: &Window, refresh_card: Rc<dyn Fn()>) {
     let popup = Window::builder()
         .title("Recent Errors — Power Axiom")
         .modal(true)
-        .default_width(640)
-        .default_height(480)
-        .resizable(true)
+        .default_width(540)
+        .default_height(330)
+        .resizable(false)
         .build();
     popup.add_css_class("auth-win");
     popup.add_css_class("errors-popup");
+    if config::load_theme_mode() == "light" {
+        popup.add_css_class("light-theme");
+    }
     popup.set_transient_for(Some(parent));
     popup.set_opacity(0.0);
 
@@ -827,12 +830,15 @@ fn open_usage_history_popup(parent: &Window, refresh_card: Rc<dyn Fn()>) {
     let popup = Window::builder()
         .title("Recent High-Usage Apps — Power Axiom")
         .modal(true)
-        .default_width(640)
-        .default_height(480)
-        .resizable(true)
+        .default_width(540)
+        .default_height(330)
+        .resizable(false)
         .build();
     popup.add_css_class("auth-win");
     popup.add_css_class("errors-popup");
+    if config::load_theme_mode() == "light" {
+        popup.add_css_class("light-theme");
+    }
     popup.set_transient_for(Some(parent));
     popup.set_opacity(0.0);
 
@@ -1080,6 +1086,16 @@ fn build_errors_card(parent: &Window) -> GtkBox {
     card
 }
 
+/// Builds the tabbed Settings UI directly inside a container for inline
+/// mounting over the monitoring card (zero popup window).
+pub fn build_inline_settings_panel(
+    parent_win: &Window,
+    open_dialog_fn: DialogFn,
+    on_close: impl Fn() + 'static,
+) -> GtkBox {
+    build_settings_content(parent_win, true, open_dialog_fn, Some(Rc::new(on_close)))
+}
+
 pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogFn) {
     let dialog = Window::builder()
         .title("Settings — Power Axiom")
@@ -1096,19 +1112,100 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
         dialog.set_transient_for(Some(parent));
     }
 
-    let root = GtkBox::new(Orientation::Vertical, 12);
-    root.set_margin_top(18);
-    root.set_margin_bottom(18);
-    root.set_margin_start(18);
-    root.set_margin_end(18);
+    let root = build_settings_content(&dialog, false, open_dialog_fn, None);
 
-    let title = Label::builder()
-        .label("SETTINGS")
-        .css_classes(["auth-title"])
-        .halign(Align::Center)
+    let close_btn = Button::with_label("Close");
+    close_btn.add_css_class("git-btn");
+    close_btn.set_halign(Align::Fill);
+    close_btn.set_hexpand(true);
+    close_btn.set_margin_start(44);
+    close_btn.set_margin_end(44);
+    close_btn.connect_clicked(clone!(@weak dialog => move |_| dialog.close()));
+    root.append(&close_btn);
+
+    dialog.set_child(Some(&root));
+    dialog.present();
+}
+
+fn build_settings_content(
+    dialog: &Window,
+    inline: bool,
+    open_dialog_fn: DialogFn,
+    on_close: Option<Rc<dyn Fn()>>,
+) -> GtkBox {
+    let dialog = dialog.clone();
+    let root = GtkBox::new(Orientation::Vertical, if inline { 8 } else { 12 });
+    if inline {
+        root.add_css_class("glass-monitor");
+        root.add_css_class("inline-settings-panel");
+        root.set_hexpand(true);
+        root.set_vexpand(false);
+        root.set_valign(Align::Start);
+        root.set_size_request(880, 304);
+    } else {
+        root.set_margin_top(18);
+        root.set_margin_bottom(18);
+        root.set_margin_start(18);
+        root.set_margin_end(18);
+
+        let title = Label::builder()
+            .label("Settings")
+            .css_classes(["auth-title"])
+            .halign(Align::Center)
+            .build();
+        root.append(&title);
+    }
+
+    let tabs_bar = GtkBox::new(Orientation::Horizontal, 4);
+    tabs_bar.add_css_class("custom-tabs-bar");
+    tabs_bar.set_homogeneous(true);
+
+    let tab_general = Button::builder()
+        .label("Appearance")
+        .css_classes(["custom-tab-btn"])
+        .focusable(false)
         .build();
-    root.append(&title);
+    let tab_guardian = Button::builder()
+        .label("Guardian")
+        .css_classes(["custom-tab-btn", "custom-tab-active"])
+        .focusable(false)
+        .build();
+    let tab_system = Button::builder()
+        .label("Diagnostics")
+        .css_classes(["custom-tab-btn"])
+        .focusable(false)
+        .build();
 
+    tabs_bar.append(&tab_general);
+    tabs_bar.append(&tab_guardian);
+    tabs_bar.append(&tab_system);
+
+    if inline {
+        let tabs_row = GtkBox::new(Orientation::Horizontal, 6);
+        tabs_row.set_hexpand(true);
+        tabs_row.set_valign(Align::Center);
+        tabs_bar.set_hexpand(true);
+        tabs_row.append(&tabs_bar);
+
+        let inline_close_btn = Button::builder()
+            .icon_name("window-close-symbolic")
+            .css_classes(["inline-settings-close-btn"])
+            .focusable(false)
+            .valign(Align::Center)
+            .tooltip_text("Close Settings")
+            .build();
+        if let Some(cb) = on_close {
+            inline_close_btn.connect_clicked(move |_| cb());
+        }
+        tabs_row.append(&inline_close_btn);
+        root.append(&tabs_row);
+    } else {
+        root.append(&tabs_bar);
+    }
+
+    let general_page = GtkBox::new(Orientation::Vertical, GAP_LARGE);
+    let guardian_page = GtkBox::new(Orientation::Vertical, GAP_LARGE);
+    let system_page = GtkBox::new(Orientation::Vertical, GAP_LARGE);
     let scroll_content = GtkBox::new(Orientation::Vertical, GAP_LARGE);
 
     // ---- 1. Appearance: Horizontal Scroll Accent Line + Dark/Light Toggle ----
@@ -1737,25 +1834,148 @@ pub fn open_settings_dialog(parent_win: Option<&Window>, open_dialog_fn: DialogF
     app_card.append(&about_btn_row);
     scroll_content.append(&app_card);
 
-    let scrolled = ScrolledWindow::builder()
-        .hscrollbar_policy(PolicyType::Never)
-        .vscrollbar_policy(PolicyType::Automatic)
-        .min_content_width(480)
-        .min_content_height(420)
-        .vexpand(true)
-        .child(&scroll_content)
+    if inline {
+        tabs_bar.add_css_class("inline-settings-tabs");
+    }
+
+    // Move cards into their logical tabs cleanly.
+    // Inline mode uses a wide 2-column grid so the full 812px monitoring width is utilized.
+    let reparent_box = |card: &GtkBox, dest: &GtkBox| {
+        if let Some(parent) = card.parent() {
+            if let Ok(b) = parent.downcast::<GtkBox>() {
+                b.remove(card);
+            }
+        }
+        dest.append(card);
+    };
+    let detach = |card: &GtkBox| {
+        if let Some(parent) = card.parent() {
+            if let Ok(b) = parent.downcast::<GtkBox>() {
+                b.remove(card);
+            }
+        }
+    };
+
+    let wrap_tab_scroll = |page: &gtk4::Widget| -> ScrolledWindow {
+        let min_h = if inline { 254 } else { 380 };
+        let sw = ScrolledWindow::builder()
+            .hscrollbar_policy(PolicyType::External)
+            .vscrollbar_policy(PolicyType::External)
+            .propagate_natural_width(false)
+            .min_content_width(if inline { 0 } else { 480 })
+            .min_content_height(min_h)
+            .vexpand(!inline)
+            .css_classes(["hidden-scroll"])
+            .child(page)
+            .build();
+        if inline {
+            sw.set_max_content_height(254);
+            sw.set_propagate_natural_height(false);
+            sw.set_height_request(254);
+        }
+        sw
+    };
+
+    let stack = gtk4::Stack::builder()
+        .transition_type(gtk4::StackTransitionType::Crossfade)
+        .transition_duration(180)
+        .vexpand(!inline)
+        .vhomogeneous(true)
         .build();
-    root.append(&scrolled);
 
-    let close_btn = Button::with_label("Close");
-    close_btn.add_css_class("git-btn");
-    close_btn.set_halign(Align::Fill);
-    close_btn.set_hexpand(true);
-    close_btn.set_margin_start(44);
-    close_btn.set_margin_end(44);
-    close_btn.connect_clicked(clone!(@weak dialog => move |_| dialog.close()));
-    root.append(&close_btn);
+    if inline {
+        let make_cols = || -> (GtkBox, GtkBox, GtkBox) {
+            let row = GtkBox::new(Orientation::Horizontal, 8);
+            row.set_homogeneous(true);
+            row.set_hexpand(true);
+            let left = GtkBox::new(Orientation::Vertical, 6);
+            let right = GtkBox::new(Orientation::Vertical, 6);
+            row.append(&left);
+            row.append(&right);
+            (row, left, right)
+        };
 
-    dialog.set_child(Some(&root));
-    dialog.present();
+        // Appearance tab: single wide card across full width
+        reparent_box(&appearance_card, &general_page);
+
+        // Guardian tab: 2 columns — Daemon + Automation | Notifications
+        let (g_row, g_left, g_right) = make_cols();
+        detach(&daemon_card);
+        detach(&auto_card);
+        detach(&notif_card);
+        g_left.append(&daemon_card);
+        g_left.append(&auto_card);
+        g_right.append(&notif_card);
+
+        // Diagnostics tab: balanced 2 columns — Usage + Errors + Tools | Safety + About
+        let (s_row, s_left, s_right) = make_cols();
+        s_row.set_valign(Align::Fill);
+        s_left.set_valign(Align::Fill);
+        s_right.set_valign(Align::Fill);
+        detach(&usage_card);
+        detach(&errors_card);
+        detach(&tools_card);
+        detach(&safety_card);
+        detach(&app_card);
+        usage_card.set_vexpand(true);
+        errors_card.set_vexpand(true);
+        tools_card.set_vexpand(false);
+        safety_card.set_vexpand(false);
+        app_card.set_vexpand(true);
+        s_left.append(&usage_card);
+        s_left.append(&errors_card);
+        s_left.append(&tools_card);
+        s_right.append(&safety_card);
+        s_right.append(&app_card);
+
+        let g_scroll = wrap_tab_scroll(general_page.upcast_ref());
+        let guard_scroll = wrap_tab_scroll(g_row.upcast_ref());
+        let diag_scroll = wrap_tab_scroll(s_row.upcast_ref());
+        stack.add_named(&g_scroll, Some("general"));
+        stack.add_named(&guard_scroll, Some("guardian"));
+        stack.add_named(&diag_scroll, Some("system"));
+    } else {
+        reparent_box(&appearance_card, &general_page);
+        reparent_box(&daemon_card, &guardian_page);
+        reparent_box(&auto_card, &guardian_page);
+        reparent_box(&notif_card, &guardian_page);
+        reparent_box(&usage_card, &system_page);
+        reparent_box(&errors_card, &system_page);
+        reparent_box(&tools_card, &system_page);
+        reparent_box(&safety_card, &system_page);
+        reparent_box(&app_card, &system_page);
+
+        stack.add_named(&wrap_tab_scroll(general_page.upcast_ref()), Some("general"));
+        stack.add_named(&wrap_tab_scroll(guardian_page.upcast_ref()), Some("guardian"));
+        stack.add_named(&wrap_tab_scroll(system_page.upcast_ref()), Some("system"));
+    }
+    stack.set_visible_child_name("guardian");
+
+    let tab_btns = [
+        (tab_general.clone(), "general"),
+        (tab_guardian.clone(), "guardian"),
+        (tab_system.clone(), "system"),
+    ];
+    for (btn, name) in &tab_btns {
+        let all_btns: Vec<Button> = tab_btns.iter().map(|(b, _)| b.clone()).collect();
+        let target_name = *name;
+        btn.connect_clicked(clone!(@weak stack, @strong btn => move |_| {
+            stack.set_visible_child_name(target_name);
+            if let Some(child) = stack.child_by_name(target_name) {
+                if let Ok(sw) = child.downcast::<ScrolledWindow>() {
+                    sw.vadjustment().set_value(0.0);
+                }
+            }
+            for b in &all_btns {
+                if *b == btn {
+                    b.add_css_class("custom-tab-active");
+                } else {
+                    b.remove_css_class("custom-tab-active");
+                }
+            }
+        }));
+    }
+
+    root.append(&stack);
+    root
 }

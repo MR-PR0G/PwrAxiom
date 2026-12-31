@@ -2,7 +2,7 @@ use glib::clone;
 use gtk4::prelude::*;
 use gtk4::{
     Align, Box, Button, Label, Orientation, Overlay, PasswordEntry, PolicyType, ProgressBar,
-    ScrolledWindow, Window,
+    Revealer, ScrolledWindow, Window,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -13,10 +13,24 @@ use crate::config;
 use crate::ui::custom_setup;
 
 thread_local! {
-    static ACTIVE_BUTTON: RefCell<Option<Button>> = const { RefCell::new(None) };
-    static CUSTOM_INDICATOR: RefCell<Option<(Box, Label)>> = const { RefCell::new(None) };
+    static CUSTOM_INDICATOR: RefCell<Option<(ScrolledWindow, Label)>> = const { RefCell::new(None) };
+    static CUSTOM_REVEALER: RefCell<Option<(Revealer, Button)>> = const { RefCell::new(None) };
+    static CUSTOM_PANEL_OPEN: RefCell<bool> = const { RefCell::new(false) };
     static DOCK_BUTTONS: RefCell<Vec<(Profile, Button)>> = const { RefCell::new(Vec::new()) };
     static DOCK_PARENT: RefCell<Option<Box>> = const { RefCell::new(None) };
+}
+
+fn animate_custom_panel(open: bool) {
+    CUSTOM_REVEALER.with(|cell| {
+        if let Some((revealer, btn)) = cell.borrow().as_ref() {
+            revealer.set_reveal_child(open);
+            if open && !btn.has_css_class("mode-btn-active") {
+                btn.add_css_class("mode-btn-custom-open");
+            } else if !open {
+                btn.remove_css_class("mode-btn-custom-open");
+            }
+        }
+    });
 }
 
 fn open_info_dialog(
@@ -28,11 +42,14 @@ fn open_info_dialog(
     let dialog = Window::builder()
         .title(title)
         .modal(true)
-        .default_width(460)
-        .default_height(280)
-        .resizable(true)
+        .default_width(440)
+        .default_height(240)
+        .resizable(false)
         .build();
     dialog.add_css_class("auth-win");
+    if config::load_theme_mode() == "light" {
+        dialog.add_css_class("light-theme");
+    }
     if let Some(parent) = parent_win {
         dialog.set_transient_for(Some(parent));
     }
@@ -130,30 +147,54 @@ fn open_info_dialog(
 fn set_custom_active_visual(active: bool) {
     CUSTOM_INDICATOR.with(|cell| {
         if let Some((panel, badge)) = cell.borrow().as_ref() {
+            badge.set_visible(false);
             if active {
                 panel.add_css_class("custom-inline-panel-active");
-                badge.set_visible(true);
             } else {
                 panel.remove_css_class("custom-inline-panel-active");
-                badge.set_visible(false);
             }
         }
     });
 }
 
-fn mark_profile_active(btn: &Button, profile: Profile) {
-    ACTIVE_BUTTON.with(|cell| {
-        if let Some(old_btn) = cell.borrow_mut().take() {
-            old_btn.remove_css_class("mode-btn-active");
-        }
-        if profile == Profile::Custom {
-            set_custom_active_visual(true);
-        } else {
-            set_custom_active_visual(false);
-            btn.add_css_class("mode-btn-active");
-            *cell.borrow_mut() = Some(btn.clone());
+fn set_custom_panel_open(open: bool) {
+    CUSTOM_PANEL_OPEN.with(|cell| {
+        *cell.borrow_mut() = open;
+    });
+    animate_custom_panel(open);
+}
+
+fn set_active_profile(profile: Option<Profile>) {
+    DOCK_BUTTONS.with(|cell| {
+        for (btn_profile, btn) in cell.borrow().iter() {
+            if Some(*btn_profile) == profile {
+                btn.remove_css_class("mode-btn-custom-open");
+                btn.add_css_class("mode-btn-active");
+            } else {
+                btn.remove_css_class("mode-btn-active");
+            }
         }
     });
+}
+
+fn mark_profile_active(_btn: &Button, profile: Profile) {
+    set_active_profile(Some(profile));
+    set_custom_active_visual(profile == Profile::Custom);
+    set_custom_panel_open(profile == Profile::Custom);
+}
+
+fn open_custom_panel() {
+    set_active_profile(None);
+    set_custom_active_visual(true);
+    set_custom_panel_open(true);
+}
+
+#[allow(dead_code)]
+fn close_custom_panel() {
+    let saved = config::load_profile();
+    set_active_profile(Some(saved));
+    set_custom_active_visual(false);
+    set_custom_panel_open(false);
 }
 
 /// Modern glass-themed confirmation dialog displaying exact `before → after`
@@ -167,7 +208,7 @@ fn open_confirm_profile_dialog(
 ) {
     let root_win_opt = parent_box.root().and_then(|r| r.downcast::<Window>().ok());
 
-    let is_already_active = ACTIVE_BUTTON.with(|cell| cell.borrow().as_ref() == Some(target_btn));
+    let is_already_active = target_btn.has_css_class("mode-btn-active");
     if is_already_active && target_enum != Profile::Custom {
         open_info_dialog(
             root_win_opt.as_ref(),
@@ -186,11 +227,14 @@ fn open_confirm_profile_dialog(
     let dialog = Window::builder()
         .title(format!("Confirm {} Profile", profile_name))
         .modal(true)
-        .default_width(500)
-        .default_height(520)
-        .resizable(true)
+        .default_width(480)
+        .default_height(360)
+        .resizable(false)
         .build();
     dialog.add_css_class("auth-win");
+    if config::load_theme_mode() == "light" {
+        dialog.add_css_class("light-theme");
+    }
     if let Some(ref root_win) = root_win_opt {
         dialog.set_transient_for(Some(root_win));
     }
@@ -326,11 +370,14 @@ fn open_sudo_fallback_dialog(
     let dialog = Window::builder()
         .title("Administrator Authentication")
         .modal(true)
-        .default_width(420)
-        .default_height(240)
+        .default_width(400)
+        .default_height(210)
         .resizable(false)
         .build();
     dialog.add_css_class("auth-win");
+    if config::load_theme_mode() == "light" {
+        dialog.add_css_class("light-theme");
+    }
     if let Some(ref root_win) = root_win_opt {
         dialog.set_transient_for(Some(root_win));
     }
@@ -408,11 +455,14 @@ fn apply_profile_async(
     let dialog = Window::builder()
         .title(format!("Applying {}", profile_name))
         .modal(true)
-        .default_width(400)
-        .default_height(190)
+        .default_width(390)
+        .default_height(165)
         .resizable(false)
         .build();
     dialog.add_css_class("auth-win");
+    if config::load_theme_mode() == "light" {
+        dialog.add_css_class("light-theme");
+    }
     if let Some(ref root_win) = root_win_opt {
         dialog.set_transient_for(Some(root_win));
     }
@@ -555,7 +605,7 @@ fn profile_index(profile: Profile) -> usize {
         Profile::Save => 1,
         Profile::Balanced => 2,
         Profile::Performance => 3,
-        Profile::Custom => 2,
+        Profile::Custom => 4,
     }
 }
 
@@ -598,51 +648,60 @@ pub fn tray_select_profile(profile: Profile) {
     let Some(btn) = btn else {
         return;
     };
+    if profile == Profile::Custom {
+        open_custom_panel();
+        if let Some(win) = parent.root().and_then(|r| r.downcast::<Window>().ok()) {
+            win.present();
+        }
+        return;
+    }
     let (title, desc) = profile_meta(profile);
     open_confirm_profile_dialog(&parent, &btn, title, desc, profile);
 }
 
-pub fn create() -> Box {
-    let main_vbox = Box::new(Orientation::Vertical, 6);
-    main_vbox.set_halign(Align::Fill);
-    main_vbox.set_hexpand(true);
-    main_vbox.set_vexpand(true);
-    main_vbox.set_margin_top(0);
+fn mode_button(label: &str, custom: bool) -> Button {
+    let btn = Button::builder()
+        .label(label)
+        .focusable(false)
+        .build();
+    btn.add_css_class("mode-btn");
+    if custom {
+        btn.add_css_class("mode-btn-custom");
+    }
+    btn
+}
 
-    // ---- 1. Unified 3D Tactile 4-Mode Dock with Magnetic Hover ----
-    let dock = Box::new(Orientation::Horizontal, 14);
+pub fn create() -> Box {
+    let main_vbox = Box::new(Orientation::Vertical, 0);
+    main_vbox.set_halign(Align::Fill);
+    main_vbox.set_valign(Align::Start);
+    main_vbox.set_hexpand(true);
+    main_vbox.set_vexpand(false);
+    main_vbox.set_margin_top(0);
+    main_vbox.set_margin_bottom(0);
+
+    let saved = config::load_profile();
+
+    let bar_row = Box::new(Orientation::Horizontal, 10);
+    bar_row.set_hexpand(true);
+
+    let dock = Box::new(Orientation::Horizontal, 4);
     dock.add_css_class("mode-dock");
     dock.set_homogeneous(true);
     dock.set_hexpand(true);
 
-    let saved = config::load_profile();
-
-    let btn_ultra_save = Button::builder()
-        .label("Ultra Save")
-        .css_classes(["mode-btn"])
-        .focusable(false)
-        .build();
-    let btn_save = Button::builder()
-        .label("Save")
-        .css_classes(["mode-btn"])
-        .focusable(false)
-        .build();
-    let btn_balanced = Button::builder()
-        .label("Balanced")
-        .css_classes(["mode-btn"])
-        .focusable(false)
-        .build();
-    let btn_perf = Button::builder()
-        .label("Performance")
-        .css_classes(["mode-btn"])
-        .focusable(false)
-        .build();
+    let btn_ultra_save = mode_button("Ultra Save", false);
+    let btn_save = mode_button("Save", false);
+    let btn_balanced = mode_button("Balanced", false);
+    let btn_perf = mode_button("Performance", false);
+    let btn_custom = mode_button("Custom", true);
 
     let dock_btns = [
         (btn_ultra_save.clone(), Profile::UltraSave),
         (btn_save.clone(), Profile::Save),
         (btn_balanced.clone(), Profile::Balanced),
         (btn_perf.clone(), Profile::Performance),
+        (btn_custom.clone(), Profile::Custom),
     ];
 
     DOCK_PARENT.with(|cell| {
@@ -656,7 +715,7 @@ pub fn create() -> Box {
         }
     });
 
-    for (btn, profile) in &dock_btns {
+    for (btn, profile) in dock_btns.iter().take(4) {
         let (title, desc) = profile_meta(*profile);
         let prof = *profile;
         btn.connect_clicked(clone!(@weak main_vbox, @strong btn => move |_| {
@@ -664,23 +723,67 @@ pub fn create() -> Box {
         }));
         dock.append(btn);
     }
+    dock.append(&btn_custom);
 
-    // ---- 2. Always-Visible Inline Custom Setup Panel ----
+    let revealer = gtk4::Revealer::builder()
+        .transition_type(gtk4::RevealerTransitionType::SlideDown)
+        .transition_duration(200)
+        .reveal_child(saved == Profile::Custom)
+        .vexpand(false)
+        .valign(Align::Start)
+        .build();
+
+    let custom_btn_for_panel = btn_custom.clone();
     let parent_for_custom = main_vbox.clone();
-    let custom_marker_btn = Button::new();
-    let (custom_panel, custom_badge) = custom_setup::build_inline_panel(saved == Profile::Custom, move || {
-        let (title, desc) = profile_meta(Profile::Custom);
-        open_confirm_profile_dialog(&parent_for_custom, &custom_marker_btn, title, desc, Profile::Custom);
-    });
+    let (custom_panel, custom_badge) = custom_setup::build_inline_panel(
+        saved == Profile::Custom,
+        move || {
+            let (title, desc) = profile_meta(Profile::Custom);
+            open_confirm_profile_dialog(
+                &parent_for_custom,
+                &custom_btn_for_panel,
+                title,
+                desc,
+                Profile::Custom,
+            );
+        },
+        clone!(@weak revealer, @weak btn_custom => move || {
+            revealer.set_reveal_child(false);
+            btn_custom.remove_css_class("mode-btn-custom-open");
+            CUSTOM_PANEL_OPEN.with(|cell| {
+                *cell.borrow_mut() = false;
+            });
+        }),
+    );
+    revealer.set_child(Some(&custom_panel));
     CUSTOM_INDICATOR.with(|cell| {
         *cell.borrow_mut() = Some((custom_panel.clone(), custom_badge));
     });
+    CUSTOM_REVEALER.with(|cell| {
+        *cell.borrow_mut() = Some((revealer.clone(), btn_custom.clone()));
+    });
 
-    if saved != Profile::Custom {
-        mark_profile_active(&dock_btns[profile_index(saved)].0, saved);
-    }
+    btn_custom.connect_clicked(clone!(@weak revealer, @weak btn_custom => move |_| {
+        let next = !revealer.reveals_child();
+        revealer.set_reveal_child(next);
+        if next && !btn_custom.has_css_class("mode-btn-active") {
+            btn_custom.add_css_class("mode-btn-custom-open");
+        } else if !next {
+            btn_custom.remove_css_class("mode-btn-custom-open");
+        }
+        CUSTOM_PANEL_OPEN.with(|cell| {
+            *cell.borrow_mut() = next;
+        });
+    }));
 
-    main_vbox.append(&dock);
-    main_vbox.append(&custom_panel);
+    CUSTOM_PANEL_OPEN.with(|cell| {
+        *cell.borrow_mut() = saved == Profile::Custom;
+    });
+
+    mark_profile_active(&dock_btns[profile_index(saved)].0, saved);
+
+    bar_row.append(&dock);
+    main_vbox.append(&bar_row);
+    main_vbox.append(&revealer);
     main_vbox
 }

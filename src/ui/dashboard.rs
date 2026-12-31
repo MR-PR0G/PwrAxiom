@@ -1,8 +1,8 @@
 use glib::clone;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, FlowBox, Label, Orientation, PolicyType, ProgressBar,
-    ScrolledWindow, SelectionMode, Spinner, Window,
+    Align, Box as GtkBox, Button, FlowBox, Label, Orientation, ProgressBar, SelectionMode,
+    Spinner, Window,
 };
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
@@ -39,6 +39,8 @@ pub struct SystemSnapshot {
     pub fan_rpm: Option<u64>,
     pub mem_used_gb: f64,
     pub mem_total_gb: f64,
+    pub mem_cache_gb: f64,
+    pub mem_swap_used_gb: f64,
     pub gpus: Vec<GpuSnapshot>,
     pub system_total_power_w: f64,
     pub system_power_estimated: bool,
@@ -406,6 +408,8 @@ pub fn init_and_start_hardware_polling() -> mpsc::Receiver<SystemSnapshot> {
                     let mut free = 0.0;
                     let mut buffers = 0.0;
                     let mut cached = 0.0;
+                    let mut swap_total = 0.0;
+                    let mut swap_free = 0.0;
                     for line in content.lines() {
                         let p: Vec<&str> = line.split_whitespace().collect();
                         if p.len() < 2 {
@@ -417,11 +421,15 @@ pub fn init_and_start_hardware_polling() -> mpsc::Receiver<SystemSnapshot> {
                             "MemFree:" => free = v,
                             "Buffers:" => buffers = v,
                             "Cached:" | "SReclaimable:" => cached += v,
+                            "SwapTotal:" => swap_total = v,
+                            "SwapFree:" => swap_free = v,
                             _ => {}
                         }
                     }
                     snap.mem_total_gb = total;
                     snap.mem_used_gb = (total - free - buffers - cached).max(0.0);
+                    snap.mem_cache_gb = (buffers + cached).max(0.0);
+                    snap.mem_swap_used_gb = (swap_total - swap_free).max(0.0);
                 }
 
                 let c_stat = cpu.static_info();
@@ -547,9 +555,9 @@ pub fn init_and_start_hardware_polling() -> mpsc::Receiver<SystemSnapshot> {
             }
 
             let sleep_ms = if GUI_ACTIVE.load(Ordering::Relaxed) {
-                500
+                1000
             } else {
-                1500
+                2500
             };
             thread::sleep(Duration::from_millis(sleep_ms));
         }
@@ -563,38 +571,40 @@ pub fn load_saved_theme() {
 }
 
 struct CoreViews {
-    usage: Label,
+    container: GtkBox,
+    area: gtk4::DrawingArea,
+    sub_lbl: Label,
+    frac: Rc<Cell<f64>>,
+    offline: Rc<Cell<bool>>,
 }
 
 struct GpuViews {
     container: GtkBox,
     bar: ProgressBar,
     bar_lbl: Label,
-    pwr_lbl: Label,
-    temp_lbl: Label,
-    vram_lbl: Label,
-    freq_lbl: Label,
+    meta_lbl: Label,
 }
 
 struct DashboardWidgets {
     cpu_brand_lbl: Label,
     total_cpu_lbl: Label,
     max_freq_lbl: Label,
-    cpu_pwr_lbl: Label,
+    cores_badge_lbl: Label,
 
     system_pwr_lbl: Label,
     avg_pwr_lbl: Label,
     system_temp_lbl: Label,
     fan_rpm_lbl: Label,
     battery_lbl: Label,
-    telemetry_top_row: GtkBox,
-    mem_bar: ProgressBar,
     mem_lbl: Label,
+    mem_detail_lbl: Label,
+    mem_bar: ProgressBar,
+    gpu_peak_lbl: Label,
 
     core_views: RefCell<Vec<CoreViews>>,
     gpu_views: RefCell<Vec<GpuViews>>,
     gpu_container: GtkBox,
-    flow_box: FlowBox,
+    cores_grid: FlowBox,
 
     has_first_snapshot: Cell<bool>,
     splash_started: Instant,
@@ -627,52 +637,60 @@ fn open_memory_boost_dialog(parent_win: Option<&Window>) {
     let dialog = Window::builder()
         .title("Memory Optimizer")
         .modal(true)
-        .default_width(460)
-        .default_height(380)
+        .default_width(420)
+        .default_height(320)
         .resizable(false)
         .build();
     dialog.add_css_class("settings-win");
+    if crate::config::load_theme_mode() == "light" {
+        dialog.add_css_class("light-theme");
+    }
     if let Some(parent) = parent_win {
         dialog.set_transient_for(Some(parent));
     }
 
-    let vbox = GtkBox::new(Orientation::Vertical, 12);
-    vbox.set_margin_top(24);
-    vbox.set_margin_bottom(24);
-    vbox.set_margin_start(24);
-    vbox.set_margin_end(24);
+    let vbox = GtkBox::new(Orientation::Vertical, 10);
+    vbox.set_margin_top(16);
+    vbox.set_margin_bottom(16);
+    vbox.set_margin_start(18);
+    vbox.set_margin_end(18);
 
     let title = Label::builder()
         .label("Memory Boost")
         .css_classes(["auth-title"])
         .halign(Align::Center)
         .build();
+    let desc_text = if stats.fuse_mount_count > 0 {
+        format!(
+            "Non-blocking cache cleanup (no global sync — {} FUSE/net mounts detected).",
+            stats.fuse_mount_count
+        )
+    } else {
+        "Non-blocking cache cleanup at idle priority — active apps stay open.".to_string()
+    };
     let desc = Label::builder()
-        .label("Flushes disk buffers and reclaims Linux page/slab cache safely without closing any running applications.")
+        .label(&desc_text)
         .css_classes(["auth-desc"])
         .wrap(true)
         .justify(gtk4::Justification::Center)
         .build();
 
-    let card = GtkBox::new(Orientation::Vertical, 6);
+    let card = GtkBox::new(Orientation::Vertical, 5);
     card.add_css_class("preview-card");
-    for (k, v) in [
-        ("Total RAM", format!("{:.0} MB", stats.total_mb)),
+    let mut rows = vec![
+        ("Available RAM", format!("{:.0} / {:.0} MB", stats.available_mb, stats.total_mb)),
         ("Active Used", format!("{:.0} MB", stats.used_mb())),
-        ("Available", format!("{:.0} MB", stats.available_mb)),
-        (
-            "Reclaimable Cache",
-            format!("{:.0} MB", stats.estimated_reclaimable_mb()),
-        ),
+        ("Clean Cache", format!("{:.0} MB", stats.estimated_reclaimable_mb())),
+        ("Dirty Pending", format!("{:.0} MB", stats.dirty_pending_mb())),
         (
             "Swap Used",
-            format!(
-                "{:.0} / {:.0} MB",
-                (stats.swap_total_mb - stats.swap_free_mb).max(0.0),
-                stats.swap_total_mb
-            ),
+            format!("{:.0} / {:.0} MB", stats.swap_used_mb(), stats.swap_total_mb),
         ),
-    ] {
+    ];
+    if let Some(psi) = stats.psi_some_avg10 {
+        rows.push(("Memory Pressure", format!("{:.2}% (10s)", psi)));
+    }
+    for (k, v) in rows {
         let row = GtkBox::new(Orientation::Horizontal, 8);
         row.append(
             &Label::builder()
@@ -725,7 +743,7 @@ fn open_memory_boost_dialog(parent_win: Option<&Window>) {
     let deep_btn = Button::with_label("Deep Clean (Stage 2)");
     deep_btn.set_css_classes(&["danger-btn"]);
     deep_btn.set_tooltip_text(Some(
-        "Drops caches twice, compacts memory, and safely flushes swap if enough free RAM exists. May briefly pause active apps.",
+        "Reclaims kernel dentry/inode slab caches at idle priority — no global sync, no swapoff, no app closing.",
     ));
     deep_btn.set_visible(false);
 
@@ -915,352 +933,221 @@ pub(crate) fn open_settings_dialog_for(root_w: Option<&Window>) {
 }
 
 fn build_cpu_panel() -> (GtkBox, Label, Label, Label, Label, FlowBox) {
-    let left_section = GtkBox::new(Orientation::Vertical, 4);
+    let left_section = GtkBox::new(Orientation::Vertical, 8);
     left_section.set_hexpand(true);
     left_section.add_css_class("cpu-box");
 
-    let brand_title = Label::builder()
-        .css_classes(["cpu-brand"])
+    let top_row = GtkBox::new(Orientation::Horizontal, 8);
+    let title = Label::builder()
+        .label("Processor")
+        .css_classes(["bento-label"])
         .halign(Align::Start)
         .build();
-    left_section.append(&brand_title);
-
-    let flow_box = FlowBox::new();
-    flow_box.set_valign(Align::Start);
-    flow_box.set_max_children_per_line(3);
-    flow_box.set_homogeneous(true);
-    flow_box.set_hexpand(true);
-    flow_box.set_selection_mode(SelectionMode::None);
-    flow_box.set_row_spacing(5);
-    flow_box.set_column_spacing(5);
-
-    let cores_scroll = ScrolledWindow::builder()
-        .hscrollbar_policy(PolicyType::Never)
-        .vscrollbar_policy(PolicyType::External)
-        .min_content_height(68)
-        .max_content_height(238)
-        .propagate_natural_height(true)
+    let cpu_brand_lbl = Label::builder()
+        .label("")
+        .css_classes(["bento-sub"])
+        .halign(Align::Start)
         .hexpand(true)
-        .vexpand(false)
-        .css_classes(["hidden-scroll"])
-        .child(&flow_box)
         .build();
-
-    let cores_wrapper = GtkBox::new(Orientation::Vertical, 0);
-    cores_wrapper.add_css_class("cores-wrapper");
-    cores_wrapper.set_vexpand(false);
-    cores_wrapper.append(&cores_scroll);
-    left_section.set_vexpand(false);
-    left_section.append(&cores_wrapper);
-
-    let bottom_row = GtkBox::new(Orientation::Horizontal, 20);
-    bottom_row.set_margin_top(15);
-    bottom_row.set_halign(Align::Center);
-
-    let box_use = GtkBox::new(Orientation::Vertical, 2);
-    let lbl_use_title = Label::builder()
-        .label("USAGE")
-        .css_classes(["dash-title"])
-        .halign(Align::Center)
+    let cores_badge = Label::builder()
+        .label("0 / 0")
+        .css_classes(["bento-pill"])
+        .halign(Align::End)
         .build();
+    top_row.append(&title);
+    top_row.append(&cpu_brand_lbl);
+    top_row.append(&cores_badge);
+
+    let hero_row = GtkBox::new(Orientation::Horizontal, 8);
     let total_cpu_lbl = Label::builder()
-        .label("0.0 %")
-        .css_classes(["dash-value-small"])
-        .halign(Align::Center)
-        .build();
-    box_use.append(&lbl_use_title);
-    box_use.append(&total_cpu_lbl);
-
-    let box_freq = GtkBox::new(Orientation::Vertical, 2);
-    let lbl_freq_title = Label::builder()
-        .label("FREQ")
-        .css_classes(["dash-title"])
-        .halign(Align::Center)
+        .label("0%")
+        .css_classes(["bento-hero"])
+        .valign(Align::Baseline)
         .build();
     let max_freq_lbl = Label::builder()
         .label("N/A")
-        .css_classes(["dash-value-small"])
-        .halign(Align::Center)
+        .css_classes(["bento-sub"])
+        .valign(Align::Baseline)
         .build();
-    box_freq.append(&lbl_freq_title);
-    box_freq.append(&max_freq_lbl);
+    hero_row.append(&total_cpu_lbl);
+    hero_row.append(&max_freq_lbl);
 
-    let box_pwr = GtkBox::new(Orientation::Vertical, 2);
-    let lbl_pwr_title = Label::builder()
-        .label("POWER")
-        .css_classes(["dash-title"])
-        .halign(Align::Center)
-        .build();
-    let cpu_pwr_lbl = Label::builder()
-        .label("N/A")
-        .css_classes(["dash-value-small"])
-        .halign(Align::Center)
-        .build();
-    box_pwr.append(&lbl_pwr_title);
-    box_pwr.append(&cpu_pwr_lbl);
+    let cores_grid = FlowBox::new();
+    cores_grid.set_valign(Align::End);
+    cores_grid.set_vexpand(false);
+    cores_grid.set_min_children_per_line(6);
+    cores_grid.set_max_children_per_line(6);
+    cores_grid.set_homogeneous(true);
+    cores_grid.set_hexpand(true);
+    cores_grid.set_selection_mode(SelectionMode::None);
+    cores_grid.set_row_spacing(6);
+    cores_grid.set_column_spacing(6);
 
-    bottom_row.append(&box_use);
-    bottom_row.append(&box_freq);
-    bottom_row.append(&box_pwr);
-    left_section.append(&bottom_row);
+    left_section.append(&top_row);
+    left_section.append(&hero_row);
+    left_section.append(&cores_grid);
 
     (
         left_section,
-        brand_title,
+        cpu_brand_lbl,
         total_cpu_lbl,
         max_freq_lbl,
-        cpu_pwr_lbl,
-        flow_box,
+        cores_badge,
+        cores_grid,
     )
 }
 
 fn build_mid_panel() -> (
-    GtkBox,
-    GtkBox,
+    gtk4::Overlay,
     gtk4::DrawingArea,
     Label,
     Label,
     Label,
     Label,
     Label,
-    ProgressBar,
-    Label,
 ) {
-    let mid_section = GtkBox::new(Orientation::Vertical, 10);
-    mid_section.set_hexpand(true);
-    mid_section.set_valign(Align::Center);
-    mid_section.set_halign(Align::Fill);
-
     let telemetry_shell = gtk4::Overlay::new();
-    telemetry_shell.add_css_class("power-battery-card");
+    telemetry_shell.add_css_class("power-spark-shell");
     telemetry_shell.set_hexpand(true);
+    telemetry_shell.set_vexpand(false);
+    telemetry_shell.set_width_request(248);
+    telemetry_shell.set_height_request(206);
     telemetry_shell.set_overflow(gtk4::Overflow::Hidden);
 
     let sparkline = gtk4::DrawingArea::new();
     sparkline.set_hexpand(true);
-    sparkline.set_vexpand(true);
+    sparkline.set_vexpand(false);
+    sparkline.set_content_width(248);
+    sparkline.set_height_request(206);
     sparkline.set_can_target(false);
     telemetry_shell.set_child(Some(&sparkline));
 
-    let telemetry_card = GtkBox::new(Orientation::Vertical, 8);
+    let telemetry_card = GtkBox::new(Orientation::Vertical, 0);
+    telemetry_card.set_vexpand(false);
+    telemetry_card.set_valign(Align::Fill);
+    telemetry_card.set_margin_top(12);
+    telemetry_card.set_margin_bottom(10);
+    telemetry_card.set_margin_start(14);
+    telemetry_card.set_margin_end(14);
 
-    let top_row = GtkBox::new(Orientation::Horizontal, 18);
-    top_row.set_halign(Align::Center);
+    let top_row = GtkBox::new(Orientation::Horizontal, 16);
+    top_row.set_hexpand(true);
 
     let pwr_box = GtkBox::new(Orientation::Vertical, 2);
-    pwr_box.set_halign(Align::Center);
+    pwr_box.set_hexpand(true);
+    pwr_box.set_halign(Align::Start);
     let pwr_title = Label::builder()
-        .label("SYS POWER")
-        .css_classes(["dash-title"])
-        .halign(Align::Center)
+        .label("System Power")
+        .css_classes(["bento-label"])
+        .halign(Align::Start)
         .build();
     let system_pwr_lbl = Label::builder()
         .label("N/A")
-        .css_classes(["dash-value-small"])
-        .halign(Align::Center)
-        .build();
-    let avg_pwr_lbl = Label::builder()
-        .label("avg —")
-        .css_classes(["auth-sub"])
-        .halign(Align::Center)
+        .css_classes(["bento-hero"])
+        .halign(Align::Start)
         .build();
     pwr_box.append(&pwr_title);
     pwr_box.append(&system_pwr_lbl);
-    pwr_box.append(&avg_pwr_lbl);
 
     let temp_box = GtkBox::new(Orientation::Vertical, 2);
-    temp_box.set_halign(Align::Center);
+    temp_box.set_halign(Align::End);
     let temp_title = Label::builder()
-        .label("SYS TEMP")
-        .css_classes(["dash-title"])
-        .halign(Align::Center)
+        .label("Thermal")
+        .css_classes(["bento-label"])
+        .halign(Align::End)
         .build();
     let system_temp_lbl = Label::builder()
         .label("N/A")
-        .css_classes(["dash-value-small"])
-        .halign(Align::Center)
-        .build();
-    let fan_rpm_lbl = Label::builder()
-        .label("fan N/A")
-        .css_classes(["auth-sub"])
-        .halign(Align::Center)
+        .css_classes(["bento-hero"])
+        .halign(Align::End)
         .build();
     temp_box.append(&temp_title);
     temp_box.append(&system_temp_lbl);
-    temp_box.append(&fan_rpm_lbl);
 
     top_row.append(&pwr_box);
     top_row.append(&temp_box);
 
-    let battery_lbl = Label::builder()
-        .label("AC Power")
-        .css_classes(["custom-row-title"])
-        .halign(Align::Center)
-        .justify(gtk4::Justification::Center)
+    let spacer = GtkBox::new(Orientation::Vertical, 0);
+    spacer.set_vexpand(true);
+
+    let bottom_row = GtkBox::new(Orientation::Horizontal, 8);
+    let avg_pwr_lbl = Label::builder()
+        .label("Avg —")
+        .css_classes(["bento-sub"])
+        .halign(Align::Start)
+        .hexpand(true)
         .build();
+    let battery_lbl = Label::builder()
+        .label("")
+        .css_classes(["bento-sub"])
+        .halign(Align::Center)
+        .build();
+    let fan_rpm_lbl = Label::builder()
+        .label("Fan N/A")
+        .css_classes(["bento-sub"])
+        .halign(Align::End)
+        .hexpand(true)
+        .build();
+    bottom_row.append(&avg_pwr_lbl);
+    bottom_row.append(&battery_lbl);
+    bottom_row.append(&fan_rpm_lbl);
 
     telemetry_card.append(&top_row);
-    telemetry_card.append(&battery_lbl);
+    telemetry_card.append(&spacer);
+    telemetry_card.append(&bottom_row);
     telemetry_shell.add_overlay(&telemetry_card);
-    telemetry_shell.set_measure_overlay(&telemetry_card, true);
-
-    let mem_box = GtkBox::new(Orientation::Vertical, 5);
-    mem_box.set_halign(Align::Fill);
-    mem_box.set_hexpand(true);
-    let mem_title = Label::builder()
-        .label("MEMORY")
-        .css_classes(["dash-title"])
-        .halign(Align::Center)
-        .build();
-    let mem_bar = ProgressBar::new();
-    mem_bar.set_hexpand(true);
-    mem_bar.set_height_request(10);
-    mem_bar.add_css_class("mem-bar");
-    let mem_lbl = Label::builder()
-        .label("0.0 / 0.0 GB")
-        .css_classes(["dash-value-small"])
-        .halign(Align::Center)
-        .build();
-
-    let boost_btn = Button::with_label("Boost");
-    boost_btn.add_css_class("boost-btn-style");
-    boost_btn.set_halign(Align::Fill);
-    boost_btn.set_hexpand(true);
-    boost_btn.set_size_request(-1, 44);
-    boost_btn.set_margin_top(4);
-
-    boost_btn.connect_clicked(|btn| {
-        if let Some(root_w) = btn.root().and_then(|r| r.downcast::<Window>().ok()) {
-            open_memory_boost_dialog(Some(&root_w));
-        }
-    });
-
-    mem_box.append(&mem_title);
-    mem_box.append(&mem_bar);
-    mem_box.append(&mem_lbl);
-    mem_box.append(&boost_btn);
-
-    mid_section.append(&telemetry_shell);
-    mid_section.append(&mem_box);
+    telemetry_shell.set_measure_overlay(&telemetry_card, false);
 
     (
-        mid_section,
-        top_row,
+        telemetry_shell,
         sparkline,
         system_pwr_lbl,
         avg_pwr_lbl,
+        battery_lbl,
         system_temp_lbl,
         fan_rpm_lbl,
-        battery_lbl,
-        mem_bar,
-        mem_lbl,
     )
 }
 
 fn create_gpu_card(gpu: &GpuSnapshot) -> GpuViews {
-    let card_box = GtkBox::new(Orientation::Vertical, 0);
-    card_box.add_css_class("gpu-card");
-    card_box.set_hexpand(true);
+    let row_box = GtkBox::new(Orientation::Vertical, 4);
+    row_box.set_hexpand(true);
+
+    let top = GtkBox::new(Orientation::Horizontal, 8);
     let name_lbl = Label::builder()
         .label(&gpu.name)
-        .css_classes(["gpu-name"])
-        .halign(Align::Center)
+        .css_classes(["gpu-hbar-name"])
+        .halign(Align::Start)
+        .hexpand(true)
         .build();
-
-    let bar_overlay = gtk4::Overlay::new();
-    bar_overlay.add_css_class("gpu-bar-overlay");
-    bar_overlay.set_halign(Align::Center);
-    let progress_bar = ProgressBar::new();
-    progress_bar.set_orientation(Orientation::Vertical);
-    progress_bar.set_inverted(true);
-    progress_bar.add_css_class("gpu-bar");
-    progress_bar.set_vexpand(true);
-    let progress_text = Label::builder()
+    let pct_lbl = Label::builder()
         .label("0%")
-        .css_classes(["gpu-bar-text"])
-        .halign(Align::Center)
-        .valign(Align::Center)
-        .build();
-    bar_overlay.set_child(Some(&progress_bar));
-    bar_overlay.add_overlay(&progress_text);
-
-    let stats_box = GtkBox::new(Orientation::Vertical, 4);
-    stats_box.add_css_class("gpu-text-box");
-
-    let pwr_hbox = GtkBox::new(Orientation::Horizontal, 5);
-    let pwr_lbl_title = Label::builder()
-        .label("PWR:")
-        .css_classes(["gpu-stat-lbl"])
-        .build();
-    let pwr_lbl_val = Label::builder()
-        .label("N/A")
-        .css_classes(["gpu-stat-val"])
-        .hexpand(true)
+        .css_classes(["gpu-hbar-pct"])
         .halign(Align::End)
         .build();
-    pwr_hbox.append(&pwr_lbl_title);
-    pwr_hbox.append(&pwr_lbl_val);
+    top.append(&name_lbl);
+    top.append(&pct_lbl);
 
-    let temp_hbox = GtkBox::new(Orientation::Horizontal, 5);
-    let temp_lbl_title = Label::builder()
-        .label("TEMP:")
-        .css_classes(["gpu-stat-lbl"])
-        .build();
-    let temp_lbl_val = Label::builder()
-        .label("N/A")
-        .css_classes(["gpu-stat-val"])
-        .hexpand(true)
-        .halign(Align::End)
-        .build();
-    temp_hbox.append(&temp_lbl_title);
-    temp_hbox.append(&temp_lbl_val);
+    let progress_bar = ProgressBar::new();
+    progress_bar.set_orientation(Orientation::Horizontal);
+    progress_bar.add_css_class("gpu-hbar");
+    progress_bar.set_hexpand(true);
 
-    let vbox_vram = GtkBox::new(Orientation::Horizontal, 5);
-    let vram_lbl_title = Label::builder()
-        .label("VRAM:")
-        .css_classes(["gpu-stat-lbl"])
-        .build();
-    let vram_lbl_val = Label::builder()
-        .label("N/A")
-        .css_classes(["gpu-stat-val"])
-        .hexpand(true)
-        .halign(Align::End)
-        .build();
-    vbox_vram.append(&vram_lbl_title);
-    vbox_vram.append(&vram_lbl_val);
-
-    let freq_hbox = GtkBox::new(Orientation::Horizontal, 5);
-    let freq_lbl_val = Label::builder()
-        .label("N/A")
-        .css_classes(["gpu-stat-val"])
-        .hexpand(true)
-        .halign(Align::End)
+    let meta_lbl = Label::builder()
+        .label("")
+        .css_classes(["gpu-hbar-meta"])
+        .halign(Align::Start)
         .build();
 
-    let f_lbl_title = Label::builder()
-        .label("FREQ:")
-        .css_classes(["gpu-stat-lbl"])
-        .build();
-    freq_hbox.append(&f_lbl_title);
-    freq_hbox.append(&freq_lbl_val);
-
-    stats_box.append(&pwr_hbox);
-    stats_box.append(&temp_hbox);
-    stats_box.append(&vbox_vram);
-    stats_box.append(&freq_hbox);
-
-    card_box.append(&name_lbl);
-    card_box.append(&bar_overlay);
-    card_box.append(&stats_box);
+    row_box.append(&top);
+    row_box.append(&progress_bar);
+    row_box.append(&meta_lbl);
 
     GpuViews {
-        container: card_box,
+        container: row_box,
         bar: progress_bar,
-        bar_lbl: progress_text,
-        pwr_lbl: pwr_lbl_val,
-        temp_lbl: temp_lbl_val,
-        vram_lbl: vram_lbl_val,
-        freq_lbl: freq_lbl_val,
+        bar_lbl: pct_lbl,
+        meta_lbl,
     }
 }
 
@@ -1285,25 +1172,37 @@ fn update_ui_animated(w: &DashboardWidgets, snap: &SystemSnapshot, vs: &VisualSt
         });
     }
     if *w.last_cpu_brand.borrow() != snap.cpu_name {
-        w.cpu_brand_lbl.set_label(&snap.cpu_name);
+        let short_cpu = snap
+            .cpu_name
+            .replace("Intel(R) Core(TM) ", "")
+            .replace(" CPU @", " ·")
+            .split(" ·")
+            .next()
+            .unwrap_or(&snap.cpu_name)
+            .trim()
+            .to_string();
+        w.cpu_brand_lbl.set_label(&format!("· {}", short_cpu));
         *w.last_cpu_brand.borrow_mut() = snap.cpu_name.clone();
     }
     // Display exact live CPU usage on text readout (no EMA lag).
-    w.total_cpu_lbl.set_label(&format!("{:.1} %", snap.cpu_usage));
+    w.total_cpu_lbl.set_label(&format!("{:.0}%", snap.cpu_usage));
 
     if snap.cpu_freq_ghz > 0.0 {
-        w.max_freq_lbl
-            .set_label(&format!("{:.2} GHz", snap.cpu_freq_ghz));
+        if let Some(t) = snap.cpu_temp {
+            w.max_freq_lbl
+                .set_label(&format!("{:.2} GHz · {:.0}°C", snap.cpu_freq_ghz, t));
+        } else {
+            w.max_freq_lbl
+                .set_label(&format!("{:.2} GHz", snap.cpu_freq_ghz));
+        }
     } else {
         w.max_freq_lbl.set_label("N/A");
     }
 
-    if snap.cpu_power_w > 0.1 {
-        w.cpu_pwr_lbl
-            .set_label(&format!("{:.1} W", snap.cpu_power_w));
-    } else {
-        w.cpu_pwr_lbl.set_label("N/A");
-    }
+    let online_cores = snap.cores_freq.iter().filter(|&&f| f > 0.0).count();
+    let total_cores = snap.cores_freq.len();
+    w.cores_badge_lbl
+        .set_label(&format!("{} / {} cores", online_cores, total_cores));
 
     if snap.system_total_power_w > 0.1 {
         let label = if snap.system_power_estimated {
@@ -1332,17 +1231,13 @@ fn update_ui_animated(w: &DashboardWidgets, snap: &SystemSnapshot, vs: &VisualSt
     }
 
     if let Some(rpm) = snap.fan_rpm {
-        w.fan_rpm_lbl.set_label(&format!("fan {} RPM", rpm));
+        w.fan_rpm_lbl.set_label(&format!("Fan {} RPM", rpm));
     } else {
-        w.fan_rpm_lbl.set_label("fan N/A");
+        w.fan_rpm_lbl.set_label("Fan N/A");
     }
 
     if snap.battery.present {
-        let state = if snap.battery.on_ac {
-            snap.battery.status.as_str()
-        } else {
-            "Battery"
-        };
+        let src = if snap.battery.on_ac { "AC" } else { "BAT" };
         let cap = snap
             .battery
             .capacity_pct
@@ -1351,64 +1246,140 @@ fn update_ui_animated(w: &DashboardWidgets, snap: &SystemSnapshot, vs: &VisualSt
         let health = snap
             .battery
             .health_pct
-            .map(|h| format!(" • Health {:.0}%", h))
-            .unwrap_or_default();
-        let eta = snap
-            .battery
-            .time_remaining_mins
-            .map(|m| format!(" • {}h {:02}m", m / 60, m % 60))
+            .map(|h| format!(" · H{:.0}%", h))
             .unwrap_or_default();
         w.battery_lbl
-            .set_label(&format!("{} {}{}{}", state, cap, eta, health));
+            .set_label(&format!("{} {}{}", cap, src, health));
     } else {
-        w.battery_lbl.set_label("AC Power (Desktop)");
+        w.battery_lbl.set_label("AC");
     }
 
-    w.mem_bar.set_fraction(vs.mem_fraction);
     w.mem_lbl.set_label(&format!(
         "{:.1} / {:.1} GB",
         snap.mem_used_gb, snap.mem_total_gb
     ));
+    let mem_detail = if snap.mem_swap_used_gb >= 0.05 {
+        format!(
+            "Cache {:.1} GB · Swap {:.1} GB",
+            snap.mem_cache_gb, snap.mem_swap_used_gb
+        )
+    } else {
+        format!("Cache {:.1} GB", snap.mem_cache_gb)
+    };
+    w.mem_detail_lbl.set_label(&mem_detail);
+    let mem_frac = if snap.mem_total_gb > 0.0 {
+        (snap.mem_used_gb / snap.mem_total_gb).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    w.mem_bar.set_fraction(mem_frac);
 
     let mut c_views = w.core_views.borrow_mut();
     if c_views.is_empty() && !snap.cores_freq.is_empty() {
-        for i in 0..snap.cores_freq.len() {
-            let mini_box = GtkBox::new(Orientation::Horizontal, 2);
-            mini_box.add_css_class("mini-core");
+        let visible_cores = snap.cores_freq.len().min(12);
+        for _i in 0..visible_cores {
+            let mini_box = GtkBox::new(Orientation::Vertical, 4);
+            mini_box.set_halign(Align::Fill);
+            mini_box.set_hexpand(true);
+
+            let frac = Rc::new(Cell::new(0.0_f64));
+            let offline = Rc::new(Cell::new(false));
+            let area = gtk4::DrawingArea::new();
+            area.set_content_width(34);
+            area.set_content_height(48);
+            area.set_hexpand(true);
+            area.set_halign(Align::Fill);
+
+            let frac_draw = frac.clone();
+            let offline_draw = offline.clone();
+            area.set_draw_func(move |w, cr, width, height| {
+                let wf = width as f64;
+                let hf = height as f64;
+                if wf <= 2.0 || hf <= 2.0 {
+                    return;
+                }
+                let r = 8.0_f64.min(wf * 0.35).min(hf * 0.35);
+                let rounded_rect = |x: f64, y: f64, rw: f64, rh: f64, rad: f64| {
+                    let rad = rad.min(rw / 2.0).min(rh / 2.0).max(0.0);
+                    cr.new_sub_path();
+                    cr.arc(x + rw - rad, y + rad, rad, -std::f64::consts::FRAC_PI_2, 0.0);
+                    cr.arc(x + rw - rad, y + rh - rad, rad, 0.0, std::f64::consts::FRAC_PI_2);
+                    cr.arc(x + rad, y + rh - rad, rad, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+                    cr.arc(x + rad, y + rad, rad, std::f64::consts::PI, 3.0 * std::f64::consts::FRAC_PI_2);
+                    cr.close_path();
+                };
+
+                let is_light = w
+                    .root()
+                    .map(|rt| rt.has_css_class("light-theme"))
+                    .unwrap_or(false);
+
+                // Track
+                rounded_rect(0.0, 0.0, wf, hf, r);
+                if is_light {
+                    cr.set_source_rgba(15.0 / 255.0, 23.0 / 255.0, 42.0 / 255.0, 0.08);
+                } else {
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.075);
+                }
+                let _ = cr.fill();
+
+                if offline_draw.get() {
+                    return;
+                }
+
+                let f = frac_draw.get().clamp(0.0, 1.0);
+                if f <= 0.01 {
+                    return;
+                }
+
+                // Accent fill anchored smoothly at bottom
+                let fill_h = (hf * f).max(r * 1.4).min(hf);
+                let fill_y = hf - fill_h;
+                let (ar, ag, ab) = crate::config::parse_hex_rgb(&crate::config::load_theme());
+                rounded_rect(0.0, fill_y, wf, fill_h, r);
+                cr.set_source_rgba(ar as f64 / 255.0, ag as f64 / 255.0, ab as f64 / 255.0, 0.92);
+                let _ = cr.fill();
+            });
+
             let lbl_id = Label::builder()
-                .label(format!("C{}:", i))
-                .css_classes(["mini-core-lbl"])
+                .label(format!("{}%", 0))
+                .css_classes(["core-idx"])
+                .halign(Align::Center)
                 .build();
-            let lbl_val = Label::builder()
-                .label("0% | 0°C")
-                .css_classes(["mini-core-val"])
-                .build();
+            mini_box.append(&area);
             mini_box.append(&lbl_id);
-            mini_box.append(&lbl_val);
-            w.flow_box.insert(&mini_box, -1);
-            c_views.push(CoreViews { usage: lbl_val });
+            w.cores_grid.insert(&mini_box, -1);
+            c_views.push(CoreViews {
+                container: mini_box,
+                area,
+                sub_lbl: lbl_id,
+                frac,
+                offline,
+            });
         }
     }
 
-    let cpu_temp_markup = snap.cpu_temp.map_or_else(
-        || "N/A".to_string(),
-        |t| format!("<span foreground=\"{}\">{:.0}°C</span>", thermal_hex(t), t),
-    );
-
-    for i in 0..c_views.len() {
-        if let Some(view) = c_views.get(i) {
-            let freq = snap.cores_freq.get(i).cloned().unwrap_or(0.0);
-            if let Some(child) = w.flow_box.child_at_index(i as i32) {
-                if freq == 0.0 {
-                    child.add_css_class("core-offline");
-                    view.usage.set_label("OFFLINE");
-                } else {
-                    child.remove_css_class("core-offline");
-                    let usage = snap.cores_usage.get(i).cloned().unwrap_or(0.0);
-                    view.usage
-                        .set_markup(&format!("{:.0}% | {}", usage, cpu_temp_markup));
-                }
-            }
+    for (i, view) in c_views.iter().enumerate() {
+        let freq = snap.cores_freq.get(i).cloned().unwrap_or(0.0);
+        if freq == 0.0 {
+            view.container.add_css_class("core-offline");
+            view.offline.set(true);
+            view.frac.set(0.0);
+            view.sub_lbl.set_label("OFF");
+            view.area.queue_draw();
+            view.container
+                .set_tooltip_text(Some(&format!("Core {} — Offline", i)));
+        } else {
+            view.container.remove_css_class("core-offline");
+            let usage = snap.cores_usage.get(i).cloned().unwrap_or(0.0);
+            view.offline.set(false);
+            view.frac.set((usage / 100.0).clamp(0.0, 1.0).max(0.18));
+            view.sub_lbl.set_label(&format!("{:.0}%", usage));
+            view.area.queue_draw();
+            view.container.set_tooltip_text(Some(&format!(
+                "Core {} • {:.0}% • {:.2} GHz",
+                i, usage, freq
+            )));
         }
     }
 
@@ -1422,8 +1393,8 @@ fn update_ui_animated(w: &DashboardWidgets, snap: &SystemSnapshot, vs: &VisualSt
         if snap.gpus.is_empty() {
             let no_gpu = Label::builder()
                 .label("No GPU Detected")
-                .css_classes(["gpu-name"])
-                .halign(Align::Center)
+                .css_classes(["bento-sub"])
+                .halign(Align::Start)
                 .build();
             w.gpu_container.append(&no_gpu);
         } else {
@@ -1435,64 +1406,60 @@ fn update_ui_animated(w: &DashboardWidgets, snap: &SystemSnapshot, vs: &VisualSt
         }
     }
 
+    let mut peak_gpu = 0u32;
     for (i, gpu) in snap.gpus.iter().enumerate() {
         if let Some(view) = views.get(i) {
-            if let Some(current_util) = vs.gpus_util.get(i) {
-                let pct_int = current_util.round().clamp(0.0, 100.0) as u32;
-                if pct_int == 0 {
-                    view.bar.set_fraction(0.0);
-                    view.bar.add_css_class("gpu-bar-zero");
-                } else {
-                    view.bar.remove_css_class("gpu-bar-zero");
-                    view.bar
-                        .set_fraction((current_util / 100.0).clamp(0.01, 1.0));
-                }
-                view.bar_lbl.set_label(&format!("{}%", pct_int));
-            }
-
-            if gpu.is_integrated && gpu.pwr_w == 0.0 {
-                view.pwr_lbl.set_label("N/A");
-            } else if gpu.pwr_w > 0.0 {
-                view.pwr_lbl.set_label(&format!("{:.1} W", gpu.pwr_w));
+            let pct_int = vs
+                .gpus_util
+                .get(i)
+                .map(|u| u.round().clamp(0.0, 100.0) as u32)
+                .unwrap_or(0);
+            peak_gpu = peak_gpu.max(pct_int);
+            if pct_int == 0 {
+                view.bar.set_fraction(0.0);
+                view.bar.add_css_class("gpu-bar-zero");
             } else {
-                view.pwr_lbl.set_label("N/A");
+                view.bar.remove_css_class("gpu-bar-zero");
+                view.bar
+                    .set_fraction((pct_int as f64 / 100.0).clamp(0.02, 1.0));
             }
-
-            if gpu.temp_c > 0.0 {
-                view.temp_lbl.set_label(&format!("{:.0}°C", gpu.temp_c));
-            } else {
-                view.temp_lbl.set_label("N/A");
+            view.bar_lbl.set_label(&format!("{}%", pct_int));
+            let mut parts: Vec<String> = Vec::new();
+            if gpu.pwr_w > 0.05 {
+                parts.push(format!("{:.1} W", gpu.pwr_w));
             }
-
-            if gpu.freq_mhz > 0.0 {
-                view.freq_lbl.set_label(&format!("{:.0} MHz", gpu.freq_mhz));
-            } else {
-                view.freq_lbl.set_label("N/A");
-            }
-
             if gpu.is_integrated {
-                view.vram_lbl.set_label("Shared");
+                parts.push("Shared".to_string());
             } else if gpu.vram_total_gb > 0.0 {
-                view.vram_lbl.set_label(&format!(
-                    "{:.1}/{:.1} GB",
-                    gpu.vram_used_gb, gpu.vram_total_gb
-                ));
-            } else {
-                view.vram_lbl.set_label("N/A");
+                parts.push(format!("{:.1}/{:.0} GB", gpu.vram_used_gb, gpu.vram_total_gb));
             }
+            if gpu.temp_c > 0.0 {
+                parts.push(format!("{:.0}°C", gpu.temp_c));
+            } else if gpu.freq_mhz > 0.0 {
+                parts.push(format!("{:.0} MHz", gpu.freq_mhz));
+            }
+            view.meta_lbl.set_label(&parts.join(" · "));
+            view.container.set_tooltip_text(Some(&format!(
+                "{} • {:.1} W • {:.0}°C • {:.0} MHz",
+                gpu.name, gpu.pwr_w, gpu.temp_c, gpu.freq_mhz
+            )));
         }
     }
+    w.gpu_peak_lbl.set_label(&format!("{}% peak", peak_gpu));
 }
 
 pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
-    let container = GtkBox::new(Orientation::Vertical, 8);
+    let container = GtkBox::new(Orientation::Vertical, 5);
     container.set_hexpand(true);
     container.set_vexpand(false);
+    container.set_valign(Align::Start);
 
     let main_box = GtkBox::new(Orientation::Horizontal, 12);
     main_box.add_css_class("glass-monitor");
     main_box.set_hexpand(true);
     main_box.set_vexpand(false);
+    main_box.set_valign(Align::Start);
+    main_box.set_size_request(880, 248);
     main_box.set_opacity(0.0);
 
     let loading_box = GtkBox::new(Orientation::Vertical, 10);
@@ -1523,57 +1490,133 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
     monitor_overlay.set_child(Some(&main_box));
     monitor_overlay.add_overlay(&loading_box);
 
-    let (left_sec, cpu_brand_lbl, total_cpu_lbl, max_freq_lbl, cpu_pwr_lbl, flow_box) =
+    let (left_sec, cpu_brand_lbl, total_cpu_lbl, max_freq_lbl, cores_badge_lbl, cores_grid) =
         build_cpu_panel();
     let (
         mid_sec,
-        telemetry_top_row,
         sparkline,
         system_pwr_lbl,
         avg_pwr_lbl,
+        battery_lbl,
         system_temp_lbl,
         fan_rpm_lbl,
-        battery_lbl,
-        mem_bar,
-        mem_lbl,
     ) = build_mid_panel();
-    let right_sec = GtkBox::new(Orientation::Horizontal, 15);
-    right_sec.add_css_class("gpu-container");
-    right_sec.set_hexpand(true);
-    right_sec.set_homogeneous(true);
 
-    let gpu_scroll = ScrolledWindow::builder()
-        .hscrollbar_policy(PolicyType::External)
-        .vscrollbar_policy(PolicyType::Never)
-        .propagate_natural_width(true)
-        .propagate_natural_height(true)
-        .max_content_width(420)
-        .hexpand(true)
+    let right_col = GtkBox::new(Orientation::Vertical, 8);
+    right_col.set_hexpand(true);
+    right_col.set_vexpand(false);
+    right_col.set_valign(Align::Fill);
+
+    let gpu_card_shell = GtkBox::new(Orientation::Vertical, 6);
+    gpu_card_shell.add_css_class("gpu-container");
+    gpu_card_shell.set_vexpand(true);
+    gpu_card_shell.set_valign(Align::Fill);
+    let gpu_header = GtkBox::new(Orientation::Horizontal, 8);
+    gpu_header.append(
+        &Label::builder()
+            .label("Graphics")
+            .css_classes(["bento-label"])
+            .halign(Align::Start)
+            .hexpand(true)
+            .build(),
+    );
+    let gpu_peak_lbl = Label::builder()
+        .label("0% peak")
+        .css_classes(["bento-sub"])
+        .halign(Align::End)
+        .build();
+    gpu_header.append(&gpu_peak_lbl);
+    let right_sec = GtkBox::new(Orientation::Vertical, 6);
+    right_sec.set_hexpand(true);
+    let gpu_scroll = gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vscrollbar_policy(gtk4::PolicyType::External)
+        .propagate_natural_height(false)
+        .vexpand(true)
         .css_classes(["hidden-scroll"])
         .child(&right_sec)
         .build();
+    gpu_card_shell.append(&gpu_header);
+    gpu_card_shell.append(&gpu_scroll);
+
+    let mem_card = GtkBox::new(Orientation::Horizontal, 10);
+    mem_card.add_css_class("power-battery-card");
+    mem_card.set_valign(Align::End);
+    mem_card.set_vexpand(false);
+    let mem_text_col = GtkBox::new(Orientation::Vertical, 1);
+    mem_text_col.set_hexpand(true);
+    mem_text_col.set_valign(Align::Center);
+    mem_text_col.append(
+        &Label::builder()
+            .label("Memory")
+            .css_classes(["bento-label"])
+            .halign(Align::Start)
+            .build(),
+    );
+    let mem_lbl = Label::builder()
+        .label("0.0 / 0.0 GB")
+        .css_classes(["gpu-hbar-name"])
+        .halign(Align::Start)
+        .build();
+    let mem_detail_lbl = Label::builder()
+        .label("Cache —")
+        .css_classes(["bento-sub"])
+        .halign(Align::Start)
+        .build();
+    let mem_bar = ProgressBar::builder()
+        .css_classes(["mem-bar-mini"])
+        .hexpand(true)
+        .margin_top(3)
+        .build();
+    mem_text_col.append(&mem_lbl);
+    mem_text_col.append(&mem_detail_lbl);
+    mem_text_col.append(&mem_bar);
+    let boost_btn = Button::with_label("Boost");
+    boost_btn.add_css_class("boost-btn-style");
+    boost_btn.set_valign(Align::Center);
+    boost_btn.connect_clicked(|btn| {
+        if let Some(root_w) = btn.root().and_then(|r| r.downcast::<Window>().ok()) {
+            open_memory_boost_dialog(Some(&root_w));
+        }
+    });
+    mem_card.append(&mem_text_col);
+    mem_card.append(&boost_btn);
+
+    right_col.append(&gpu_card_shell);
+    right_col.append(&mem_card);
+
+    main_box.set_homogeneous(false);
+    left_sec.set_width_request(298);
+    left_sec.set_hexpand(false);
+    left_sec.set_valign(Align::Fill);
+    mid_sec.set_width_request(246);
+    mid_sec.set_hexpand(true);
+    mid_sec.set_valign(Align::Fill);
+    right_col.set_width_request(278);
+    right_col.set_hexpand(false);
 
     main_box.append(&left_sec);
     main_box.append(&mid_sec);
-    main_box.append(&gpu_scroll);
+    main_box.append(&right_col);
 
     let widgets = Rc::new(DashboardWidgets {
         cpu_brand_lbl,
         total_cpu_lbl,
         max_freq_lbl,
-        cpu_pwr_lbl,
+        cores_badge_lbl,
         system_pwr_lbl,
         avg_pwr_lbl,
         system_temp_lbl,
         fan_rpm_lbl,
         battery_lbl,
-        telemetry_top_row,
-        mem_bar,
         mem_lbl,
+        mem_detail_lbl,
+        mem_bar,
+        gpu_peak_lbl,
         core_views: RefCell::new(Vec::new()),
         gpu_views: RefCell::new(Vec::new()),
         gpu_container: right_sec,
-        flow_box,
+        cores_grid,
         has_first_snapshot: Cell::new(false),
         splash_started: Instant::now(),
         main_box: main_box.clone(),
@@ -1614,7 +1657,17 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
         let gf = g as f64 / 255.0;
         let bf = b as f64 / 255.0;
 
-        // Soft fill under curve (a single sample is drawn as a flat line).
+        // Clip sparkline cleanly inside the card's 18px rounded corners.
+        let rad = 18.0_f64.min(w / 2.0).min(h / 2.0);
+        cr.new_sub_path();
+        cr.arc(w - rad, rad, rad, -std::f64::consts::FRAC_PI_2, 0.0);
+        cr.arc(w - rad, h - rad, rad, 0.0, std::f64::consts::FRAC_PI_2);
+        cr.arc(rad, h - rad, rad, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+        cr.arc(rad, rad, rad, std::f64::consts::PI, 3.0 * std::f64::consts::FRAC_PI_2);
+        cr.close_path();
+        cr.clip();
+
+        // Soft fill under curve with horizontal feather fade on both edges.
         cr.move_to(0.0, h);
         if n == 1 {
             let y = y_for(hist[0]);
@@ -1627,7 +1680,12 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
         }
         cr.line_to(w, h);
         cr.close_path();
-        cr.set_source_rgba(rf, gf, bf, 0.14);
+        let area_grad = gtk4::cairo::LinearGradient::new(0.0, 0.0, w, 0.0);
+        area_grad.add_color_stop_rgba(0.0, rf, gf, bf, 0.0);
+        area_grad.add_color_stop_rgba(0.16, rf, gf, bf, 0.14);
+        area_grad.add_color_stop_rgba(0.84, rf, gf, bf, 0.14);
+        area_grad.add_color_stop_rgba(1.0, rf, gf, bf, 0.0);
+        let _ = cr.set_source(&area_grad);
         let _ = cr.fill();
 
         // Crisp translucent line
@@ -1646,15 +1704,20 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
                 }
             }
         }
-        cr.set_source_rgba(rf, gf, bf, 0.45);
+        let edge_grad = gtk4::cairo::LinearGradient::new(0.0, 0.0, w, 0.0);
+        edge_grad.add_color_stop_rgba(0.0, rf, gf, bf, 0.0);
+        edge_grad.add_color_stop_rgba(0.18, rf, gf, bf, 0.55);
+        edge_grad.add_color_stop_rgba(0.82, rf, gf, bf, 0.55);
+        edge_grad.add_color_stop_rgba(1.0, rf, gf, bf, 0.0);
+        let _ = cr.set_source(&edge_grad);
         cr.set_line_width(2.0);
         let _ = cr.stroke();
 
-        // Highlight the latest sample.
+        // Subtle feathered dot on latest sample when not at edge.
         let last_val = *hist.back().unwrap_or(&0.0);
         let last_x = if n > 1 { (n - 1) as f64 * step_x } else { w };
-        cr.arc(last_x.min(w - 3.0), y_for(last_val), 3.0, 0.0, std::f64::consts::TAU);
-        cr.set_source_rgba(rf, gf, bf, 0.9);
+        cr.arc(last_x.min(w - 4.0), y_for(last_val), 2.5, 0.0, std::f64::consts::TAU);
+        cr.set_source_rgba(rf, gf, bf, 0.55);
         let _ = cr.fill();
     }));
 
@@ -1685,16 +1748,16 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
         }),
     );
 
-    // Efficient 5 Hz smoothing tick (avoids 30 FPS idle redraws in a power management app).
-    // While the window is inactive or hidden the tick backs off to 1 Hz / 0.5 Hz.
+    // Smooth analog interpolation tick (10 Hz while converging to a new 1s snapshot,
+    // backs off when inactive/hidden to keep idle CPU usage minimal).
     let smoothing_tick = Rc::new(Cell::new(0u32));
     glib::timeout_add_local(
-        Duration::from_millis(200),
+        Duration::from_millis(100),
         clone!(@strong widgets, @strong target_snapshot, @strong visual_state, @strong smoothing_tick => @default-return glib::ControlFlow::Continue, move || {
             let tick = smoothing_tick.get().wrapping_add(1);
             smoothing_tick.set(tick);
 
-            let root_window = widgets.telemetry_top_row.root().and_then(|r| r.downcast::<Window>().ok());
+            let root_window = widgets.main_box.root().and_then(|r| r.downcast::<Window>().ok());
             let (window_visible, window_active) = match root_window.as_ref() {
                 Some(win) => (win.is_visible(), win.is_active()),
                 None => (true, true),
@@ -1702,9 +1765,9 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
             let active = window_visible && window_active;
             GUI_ACTIVE.store(active, Ordering::Relaxed);
             let should_update = if !window_visible {
-                tick.is_multiple_of(10)
+                tick.is_multiple_of(20)
             } else if !window_active {
-                tick.is_multiple_of(5)
+                tick.is_multiple_of(10)
             } else {
                 true
             };
@@ -1720,37 +1783,36 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
             let target = target_snapshot.borrow();
             let mut vs = visual_state.borrow_mut();
 
-            vs.cpu_usage += (target.cpu_usage - vs.cpu_usage) * 0.45;
-
+            let cpu_diff = target.cpu_usage - vs.cpu_usage;
             let target_mem_frac = if target.mem_total_gb > 0.0 { target.mem_used_gb / target.mem_total_gb } else { 0.0 };
-            vs.mem_fraction += (target_mem_frac - vs.mem_fraction) * 0.45;
+            let mem_diff = target_mem_frac - vs.mem_fraction;
 
+            let mut gpu_moving = false;
             if vs.gpus_util.len() != target.gpus.len() {
                 vs.gpus_util = target.gpus.iter().map(|g| g.util).collect();
+                gpu_moving = true;
             } else {
                 for (i, gpu) in target.gpus.iter().enumerate() {
-                    vs.gpus_util[i] += (gpu.util - vs.gpus_util[i]) * 0.45;
+                    let gd = gpu.util - vs.gpus_util[i];
+                    if gd.abs() > 0.08 {
+                        vs.gpus_util[i] += gd * 0.22;
+                        gpu_moving = true;
+                    } else {
+                        vs.gpus_util[i] = gpu.util;
+                    }
                     if gpu.util == 0.0 && vs.gpus_util[i] < 0.5 {
                         vs.gpus_util[i] = 0.0;
                     }
                 }
             }
 
-            if let Some(root_w) = widgets.telemetry_top_row.root() {
-                let win_h = root_w.height();
-                let want_vertical = win_h >= 780;
-                let target_orient = if want_vertical {
-                    Orientation::Vertical
-                } else {
-                    Orientation::Horizontal
-                };
-                if widgets.telemetry_top_row.orientation() != target_orient {
-                    widgets.telemetry_top_row.set_orientation(target_orient);
-                    widgets
-                        .telemetry_top_row
-                        .set_spacing(if want_vertical { 8 } else { 18 });
-                }
+            let still_moving = cpu_diff.abs() > 0.08 || mem_diff.abs() > 0.0005 || gpu_moving;
+            if widgets.has_first_snapshot.get() && !still_moving && !tick.is_multiple_of(10) {
+                return glib::ControlFlow::Continue;
             }
+
+            vs.cpu_usage += cpu_diff * 0.22;
+            vs.mem_fraction += mem_diff * 0.22;
 
             update_ui_animated(&widgets, &target, &vs);
             glib::ControlFlow::Continue
@@ -1761,19 +1823,22 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
     header_bar.add_css_class("top-header-bar");
     header_bar.set_valign(Align::Center);
 
+    let title_row = GtkBox::new(Orientation::Horizontal, 8);
+    title_row.set_valign(Align::Center);
+    title_row.set_hexpand(true);
+
     let header_title = Label::builder()
         .label("POWER AXIOM")
         .css_classes(["app-header-title"])
         .halign(Align::Start)
-        .valign(Align::Center)
+        .valign(Align::Baseline)
         .build();
 
     let powered_btn = Button::builder()
         .label("Powered by Mr.Prog")
         .css_classes(["powered-by-btn"])
         .halign(Align::Start)
-        .valign(Align::Center)
-        .hexpand(true)
+        .valign(Align::Baseline)
         .focusable(false)
         .build();
     powered_btn.connect_clicked(|_| {
@@ -1781,26 +1846,70 @@ pub fn create(receiver: mpsc::Receiver<SystemSnapshot>) -> GtkBox {
             .arg("https://github.com/MR-PR0G")
             .spawn();
     });
+    title_row.append(&header_title);
+    title_row.append(&powered_btn);
+
+    let monitor_stack = gtk4::Stack::builder()
+        .transition_type(gtk4::StackTransitionType::Crossfade)
+        .transition_duration(200)
+        .hhomogeneous(true)
+        .vhomogeneous(false)
+        .interpolate_size(true)
+        .hexpand(true)
+        .vexpand(false)
+        .valign(Align::Start)
+        .width_request(880)
+        .height_request(248)
+        .build();
+    monitor_stack.add_named(&monitor_overlay, Some("monitor"));
+    monitor_stack.set_visible_child_name("monitor");
 
     let settings_btn = Button::builder()
         .halign(Align::End)
         .valign(Align::Center)
-        .tooltip_text("Settings & Daemons")
+        .tooltip_text("Settings & Guardian")
         .css_classes(["settings-corner-btn"])
+        .focusable(false)
         .icon_name("preferences-system-symbolic")
         .build();
 
-    settings_btn.connect_clicked(|btn| {
-        let root_w = btn.root().and_then(|r| r.downcast::<Window>().ok());
-        open_settings_dialog_for(root_w.as_ref());
-    });
+    let settings_mounted = Rc::new(Cell::new(false));
+    settings_btn.connect_clicked(clone!(@weak monitor_stack, @weak settings_btn, @strong settings_mounted => move |btn| {
+        if !settings_mounted.get() {
+            if let Some(root_w) = btn.root().and_then(|r| r.downcast::<Window>().ok()) {
+                let open_dialog_hook: settings::DialogFn = std::boxed::Box::new(move |parent, title, text| {
+                    open_generic_info_dialog(parent, title, text);
+                });
+                let panel = settings::build_inline_settings_panel(
+                    &root_w,
+                    open_dialog_hook,
+                    clone!(@weak monitor_stack, @weak settings_btn => move || {
+                        monitor_stack.set_visible_child_name("monitor");
+                        settings_btn.remove_css_class("settings-open");
+                    }),
+                );
+                monitor_stack.add_named(&panel, Some("settings"));
+                settings_mounted.set(true);
+            } else {
+                open_settings_dialog_for(None);
+                return;
+            }
+        }
+        let showing_settings = monitor_stack.visible_child_name().as_deref() == Some("settings");
+        if showing_settings {
+            monitor_stack.set_visible_child_name("monitor");
+            settings_btn.remove_css_class("settings-open");
+        } else {
+            monitor_stack.set_visible_child_name("settings");
+            settings_btn.add_css_class("settings-open");
+        }
+    }));
 
-    header_bar.append(&header_title);
-    header_bar.append(&powered_btn);
+    header_bar.append(&title_row);
     header_bar.append(&settings_btn);
 
     container.append(&header_bar);
-    container.append(&monitor_overlay);
+    container.append(&monitor_stack);
 
     container
 }

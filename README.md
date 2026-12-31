@@ -4,7 +4,7 @@
 
 **Power Axiom** unifies CPU frequency & core parking, Intel/AMD power limits, NVIDIA wattage caps, GPU telemetry, battery thresholds, memory reclaim, and automatic per-app performance switching into one sleek, fast, **Rust + GTK4** control center.
 
-![Version](https://img.shields.io/badge/Version-0.5.2-ffaa00.svg)
+![Version](https://img.shields.io/badge/Version-0.6.0-0a84ff.svg)
 ![Platform](https://img.shields.io/badge/Platform-Linux-lightgrey.svg)
 ![GTK](https://img.shields.io/badge/GUI-GTK4-green.svg)
 ![Rust](https://img.shields.io/badge/Language-Rust-orange.svg)
@@ -17,6 +17,16 @@
 ---
 
 ## ✨ What's New
+
+### v0.6.0
+
+- **🎨 Compact Floating Bento / Material 3 UI Redesign** — unified dark graphite & frosted light themes, Apple System Blue (`#0a84ff`) default accent, slimmer iconless wordmark header with subtle `Powered by Mr.Prog` link, chunky rounded vertical pill CPU core bars (`6×2`), feathered edge-to-edge system power sparkline, horizontal slim GPU bars showing live `PWR · VRAM · TEMP`, and a live Memory card with `Cache · Swap` breakdown + mini progress bar.
+- **🎛️ Unified 5-Button Dock & Equal 3-Tab `Custom Setup`** — `Ultra Save | Save | Balanced | Performance | Custom` sit in a single tactile 3D segmented dock. Opening `Custom` slides down a zero-scroll panel with **3 identical `3×3` tabs** (`CPU & Limits`, `GPU & Power`, `Kernel & I/O` — 27 hardware-aware controls) plus a compact header bar with Presets dropdown, Save/Delete, Reset, Apply, and Collapse. Fixed window width and removed dynamic `.compact-height` layout jumps so monitoring never shifts.
+- **⚙️ Inline 2-Column Settings Panel** — clicking the minimal borderless gear icon smoothly crossfades the monitoring card into an inline 3-tab panel (`Appearance`, `Guardian`, `Diagnostics`) with a slight animated expansion, balanced 2-column layout, and an integrated round close (`×`) button.
+- **⚡ Lighter Polling & Silky Analog Interpolation** — hardware sensor polling now runs at `1 Hz` when active (`2.5 Hz` idle backoff at `2500ms`) with smooth exponential lerp animation that skips redundant redraws when steady.
+- **🧹 FUSE/Btrfs-Safe Memory Optimizer** — completely removed global `sync`, `swapoff -a`, `compact_memory=1`, and combined `drop_caches=3` (which could hang in uninterruptible kernel `D`-state on systems with FUSE/network/Btrfs mounts). Now checks `Dirty + Writeback` pending MB, counts FUSE/remote mounts, exposes PSI memory pressure, and runs **Stage 1 (`drop_caches=1`)** and **Stage 2 (`drop_caches=2`)** separately under `ionice -c3 nice -n 19` with strict timeouts.
+- **🛡️ Broader Daemon Conflict Detection & Unified Popups** — detects `power-profiles-daemon`, `tuned`, `tlp`, `auto-cpufreq`, and `system76-power` and surfaces clear warnings when a competing daemon may override manual tuning. All modal dialogs (Profile Confirm, Sudo, Progress, Info, Verify, Memory Boost, Errors, Usage History) now share compact dimensions and full `light-theme` support.
+- **📦 Smarter Cross-Distro `installer.sh`** — runs `apt-get update` before probing package names and detects `libglib2.0-0t64`, `pkexec`, `polkitd`, and legacy `policykit-1` independently for Debian 12/13, Ubuntu, Arch, Fedora, and openSUSE.
 
 ### v0.5.2
 
@@ -92,7 +102,7 @@ Configure **Battery Threshold** and **Per-App Boost** rules inside **Settings �
 | ⚖️ **Balanced** | Dynamic P-State `powersave` + `balance_performance` EPP (or `schedutil` fallback), 100% frequency cap, balanced GPU/ASPM/SATA defaults. |
 | 🔋 **Save** | 75% CPU frequency cap, Turbo/Boost **off**, `balance_power` EPP, low-power GPU target, `min_power` SATA, USB autosuspend (no HID), audio & Wi-Fi save (`3000 cs`). |
 | 🌙 **Ultra Save** | Aggressive laptop battery mode: **safely offlines half of CPU cores** (on 4+ thread CPUs, never touching `cpu0`), 45% CPU frequency cap, Turbo/Boost **off**, `power` EPP, `powersupersave` ASPM, Intel iGPU capped (~45%) / AMD DPM `low`, USB/Audio/Wi-Fi save, `6000 cs` writeback, NMI watchdog off. |
-| 🛠️ **Custom Setup** | Always-open, responsive 3-tab panel (**CPU & Power**, **GPU & Battery**, **Storage & Kernel**) that fills the available window width/height without inner scrolling. Full-width segmented tabs with smooth transitions, muted safety note in the header, and precise tooltips. Every choice/slider is oriented left = lowest power/save, middle = balanced/default, right = highest performance. CPU & Power has 12 tiles including **HWP Dynamic Boost** and **Intel Energy Efficiency** (`intel_pstate/hwp_dynamic_boost` and `intel_pstate/energy_efficiency`), CPU PL2 short-term burst limit, and Intel MSR undervolting (-70..0 mV in 5 mV steps, applied to core+cache with readback verification and BIOS/Plundervolt lock detection; locked systems show `BIOS locked`). GPU & Battery includes Intel iGPU min/max frequency, NVIDIA runtime autosuspend, NVIDIA wattage limit and battery charge limit. Footer: **Saved Presets**, **Reset**, **Verify**, **Apply**; **Verify** opens a readback dialog for the saved profile showing ✓ verified / ✗ mismatch / – skipped items. |
+| 🛠️ **Custom Setup** | Compact 5-button dock toggle revealing **3 equal `3×3` tabs** with zero scrollbars (**CPU & Limits**, **GPU & Power**, **Kernel & I/O** — 27 hardware-aware controls) plus a compact header bar (**Presets**, **Save/Delete**, **Reset**, **Apply**, **Collapse**). Every choice/slider is oriented left = lowest power/save, middle = balanced/default, right = highest performance. Includes **HWP Dynamic Boost**, **Intel Energy Efficiency**, RAPL PL1/PL2 limits, Intel MSR undervolting (`-70..0 mV` in `5 mV` steps with readback verification and BIOS/Plundervolt lock detection), Intel iGPU min/max clocks, NVIDIA runtime autosuspend & wattage cap, battery charge limit, PCIe ASPM, SATA ALPM, I/O scheduler, writeback, swappiness, NMI, USB, audio, and Wi-Fi toggles. |
 
 ---
 

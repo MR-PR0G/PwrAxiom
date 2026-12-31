@@ -27,16 +27,16 @@ fn tab_grid(_cols: i32) -> Grid {
         .column_homogeneous(true)
         .row_homogeneous(true)
         .column_spacing(8)
-        .row_spacing(4)
+        .row_spacing(6)
         .hexpand(true)
-        .vexpand(true)
+        .vexpand(false)
         .build()
 }
 
 fn prepare_tile(widget: &impl IsA<gtk4::Widget>) {
     let w: &gtk4::Widget = widget.upcast_ref();
     w.set_hexpand(true);
-    w.set_vexpand(true);
+    w.set_vexpand(false);
 }
 
 fn as_widget(widget: &impl IsA<gtk4::Widget>) -> &gtk4::Widget {
@@ -186,11 +186,14 @@ fn open_verify_dialog(parent: Option<Window>) {
     let dialog = Window::builder()
         .title("Verify Saved Profile")
         .modal(true)
-        .default_width(600)
-        .default_height(480)
-        .resizable(true)
+        .default_width(520)
+        .default_height(340)
+        .resizable(false)
         .build();
     dialog.add_css_class("auth-win");
+    if config::load_theme_mode() == "light" {
+        dialog.add_css_class("light-theme");
+    }
     if let Some(p) = parent {
         dialog.set_transient_for(Some(&p));
     }
@@ -316,14 +319,16 @@ fn open_verify_dialog(parent: Option<Window>) {
 /// Modern 3-tab Custom Setup panel with full-width tabs, custom sliders/choice
 /// tracks, capability-aware dimming + precise tooltips, fixed footer and no
 /// inner scrolling.
-pub fn build_inline_panel<F>(is_custom_active: bool, on_apply: F) -> (GtkBox, Label)
+pub fn build_inline_panel<F, C>(is_custom_active: bool, on_apply: F, on_collapse: C) -> (ScrolledWindow, Label)
 where
     F: Fn() + 'static,
+    C: Fn() + 'static,
 {
     let (caps, initial) = match BackendManager::global().lock() {
         Ok(m) => (m.hardware().probe(), m.custom_config()),
         Err(_) => {
-            return (GtkBox::new(Orientation::Vertical, 0), Label::new(None));
+            let empty = ScrolledWindow::new();
+            return (empty, Label::new(None));
         }
     };
     let msr_status = config::load_msr_status();
@@ -360,65 +365,50 @@ where
     let aspm_unsupported = config::load_aspm_status().as_deref() == Some("unsupported");
 
     let panel = GtkBox::new(Orientation::Vertical, 2);
-    panel.add_css_class("custom-inline-panel");
-    if is_custom_active {
-        panel.add_css_class("custom-inline-panel-active");
-    }
+    panel.add_css_class("custom-inline-panel-content");
     panel.set_hexpand(true);
-    panel.set_vexpand(true);
+    panel.set_vexpand(false);
 
-    // ---- Header ----
-    let header = GtkBox::new(Orientation::Horizontal, 10);
+    // ---- Sleek Unified Action Header (No redundant title — Presets fills left!) ----
+    let header = GtkBox::new(Orientation::Horizontal, 6);
+    header.add_css_class("custom-action-header");
     header.set_valign(Align::Center);
-    let title = Label::builder()
-        .label("CUSTOM SETUP")
-        .css_classes(["cpu-brand"])
-        .halign(Align::Start)
-        .valign(Align::Center)
-        .build();
     let active_badge = Label::builder()
-        .label("● ACTIVE")
-        .css_classes(["custom-active-badge"])
-        .halign(Align::Start)
-        .valign(Align::Center)
-        .visible(is_custom_active)
+        .label("")
+        .visible(false)
         .build();
-    let risk_note = Label::builder()
-        .label("Advanced hardware controls — changes affect stability, heat & battery; use at your own risk.")
-        .css_classes(["custom-risk-note"])
-        .halign(Align::End)
+    let collapse_btn = Button::builder()
+        .icon_name("go-up-symbolic")
+        .css_classes(["custom-hdr-icon"])
+        .focusable(false)
         .valign(Align::Center)
-        .hexpand(true)
-        .tooltip_text("Changing CPU, GPU, power or kernel settings affects stability, heat and battery life. Values are clamped to safe hardware bounds; proceed knowingly.")
+        .tooltip_text("Collapse Custom Setup")
         .build();
-    header.append(&title);
-    header.append(&active_badge);
-    header.append(&risk_note);
-    panel.append(&header);
+    collapse_btn.connect_clicked(move |_| on_collapse());
 
-    let body = GtkBox::new(Orientation::Vertical, 2);
-    body.set_vexpand(true);
+    let body = GtkBox::new(Orientation::Vertical, 8);
+    body.set_vexpand(false);
 
-    // ---- Full-width 3-tab segmented bar ----
+    // ---- 3-Tab Equal Pill Segmented Bar (each tab is 3×3 = 9 controls) ----
     let tabs_bar = GtkBox::new(Orientation::Horizontal, 4);
     tabs_bar.add_css_class("custom-tabs-bar");
     tabs_bar.set_homogeneous(true);
     tabs_bar.set_hexpand(true);
     let tab_specs = [
         (
-            "CPU & Power",
+            "CPU & Limits",
             "cpu",
-            "Frequency scaling, turbo, core count, MSR undervolt, HWP boost/efficiency and CPU power limits (PL1 long-term / PL2 short-term).",
+            "Governor, EPP, frequency limits, active cores, turbo boost, RAPL PL1/PL2, and undervolt.",
         ),
         (
-            "GPU & Battery",
+            "GPU & Power",
             "gpu",
-            "GPU power/clock targets, NVIDIA wattage cap and battery charge threshold.",
+            "GPU power/clock targets, NVIDIA cap, battery limit, EPB, HWP boost, and energy efficiency.",
         ),
         (
-            "Storage & Kernel",
+            "Kernel & I/O",
             "storage",
-            "PCIe/SATA/USB/audio/Wi-Fi power saving, I/O scheduler, VM writeback/swappiness and NMI watchdog.",
+            "PCIe ASPM, SATA ALPM, I/O scheduler, writeback, swappiness, NMI, USB, audio, and Wi-Fi.",
         ),
     ];
     let tab_buttons = [
@@ -433,17 +423,16 @@ where
     let tab_desc = Label::builder()
         .label(tab_specs[0].2)
         .css_classes(["custom-tab-desc"])
-        .halign(Align::Start)
-        .wrap(true)
+        .visible(false)
         .build();
 
     let stack = Stack::builder()
-        .transition_type(StackTransitionType::SlideLeftRight)
-        .transition_duration(200)
+        .transition_type(StackTransitionType::Crossfade)
+        .transition_duration(180)
         .hhomogeneous(true)
         .vhomogeneous(true)
         .hexpand(true)
-        .vexpand(true)
+        .vexpand(false)
         .build();
 
     // ---- Shared controls ----
@@ -948,38 +937,35 @@ where
         }),
     );
 
-    // ---- Tab 1: CPU & Power (4 columns × 3 rows) ----
+    // ---- Tab 1: CPU & Limits (3 columns × 3 rows — uniform size) ----
     let cpu_page = GtkBox::new(Orientation::Vertical, 0);
     cpu_page.set_hexpand(true);
-    cpu_page.set_vexpand(true);
-    let cpu_grid = tab_grid(4);
+    cpu_page.set_vexpand(false);
+    let cpu_grid = tab_grid(3);
     for (col, w) in [
         as_widget(gov.root()),
         as_widget(epp.root()),
         as_widget(freq.root()),
         as_widget(min_freq.root()),
-        as_widget(turbo.root()),
         as_widget(cores.root()),
-        as_widget(uv.root()),
-        as_widget(epb.root()),
-        as_widget(hwp.root()),
-        as_widget(ee.root()),
+        as_widget(turbo.root()),
         as_widget(rapl.root()),
         as_widget(pl2.root()),
+        as_widget(uv.root()),
     ]
     .into_iter()
     .enumerate()
     {
         prepare_tile(w);
-        cpu_grid.attach(w, (col % 4) as i32, (col / 4) as i32, 1, 1);
+        cpu_grid.attach(w, (col % 3) as i32, (col / 3) as i32, 1, 1);
     }
     cpu_page.append(&cpu_grid);
 
-    // ---- Tab 2: GPU & Battery (2 columns × 3 rows) ----
+    // ---- Tab 2: GPU & Power (3 columns × 3 rows — uniform size) ----
     let gpu_page = GtkBox::new(Orientation::Vertical, 0);
     gpu_page.set_hexpand(true);
-    gpu_page.set_vexpand(true);
-    let gpu_grid = tab_grid(2);
+    gpu_page.set_vexpand(false);
+    let gpu_grid = tab_grid(3);
     for (col, w) in [
         as_widget(gpu.root()),
         as_widget(igpu_min_s.root()),
@@ -987,30 +973,33 @@ where
         as_widget(nv.root()),
         as_widget(bat.root()),
         as_widget(dgpu_auto.root()),
+        as_widget(epb.root()),
+        as_widget(hwp.root()),
+        as_widget(ee.root()),
     ]
     .into_iter()
     .enumerate()
     {
         prepare_tile(w);
-        gpu_grid.attach(w, (col % 2) as i32, (col / 2) as i32, 1, 1);
+        gpu_grid.attach(w, (col % 3) as i32, (col / 3) as i32, 1, 1);
     }
     gpu_page.append(&gpu_grid);
 
-    // ---- Tab 3: Storage & Kernel (3 columns × 3 rows) ----
+    // ---- Tab 3: Kernel & I/O (3 columns × 3 rows — uniform size) ----
     let storage_page = GtkBox::new(Orientation::Vertical, 0);
     storage_page.set_hexpand(true);
-    storage_page.set_vexpand(true);
+    storage_page.set_vexpand(false);
     let storage_grid = tab_grid(3);
     for (col, w) in [
         as_widget(aspm.root()),
         as_widget(sata.root()),
         as_widget(sched.root()),
-        as_widget(usb.root()),
-        as_widget(audio.root()),
-        as_widget(wifi.root()),
         as_widget(wb.root()),
         as_widget(swap.root()),
         as_widget(nmi.root()),
+        as_widget(usb.root()),
+        as_widget(audio.root()),
+        as_widget(wifi.root()),
     ]
     .into_iter()
     .enumerate()
@@ -1048,7 +1037,6 @@ where
     }
 
     body.append(&tabs_bar);
-    body.append(&tab_desc);
     body.append(&stack);
 
     // ---- Fixed footer: presets on the left, actions on the right ----
@@ -1183,6 +1171,7 @@ where
 
     let apply_btn = Button::with_label("Apply");
     apply_btn.add_css_class("boost-btn-style");
+    apply_btn.set_width_request(118);
 
     let govs_owned = gov_opts.clone();
     let epps_owned = epp_opts.clone();
@@ -1618,17 +1607,44 @@ where
         open_verify_dialog(parent);
     }));
 
-    footer_left.append(&preset_dd);
-    footer_left.append(&preset_action_stack);
-    footer_right.append(&reset_btn);
-    footer_right.append(&verify_btn);
-    footer_right.append(&apply_btn);
-    footer.append(&footer_left);
-    footer.append(&footer_right);
-    body.append(&footer);
+    // Unified compact top action row: Presets (fills left) + Save/Delete + Reset + Apply + Collapse.
+    preset_dd.set_hexpand(true);
+    preset_dd.set_width_request(120);
+    preset_dd.add_css_class("custom-hdr-dd");
+    save_preset_btn.set_css_classes(&["custom-hdr-btn"]);
+    del_preset_btn.set_css_classes(&["custom-hdr-icon"]);
+    reset_btn.set_css_classes(&["custom-hdr-btn"]);
+    apply_btn.set_css_classes(&["custom-hdr-apply"]);
+    apply_btn.set_width_request(96);
+
+    header.append(&preset_dd);
+    header.append(&preset_action_stack);
+    header.append(&reset_btn);
+    header.append(&apply_btn);
+    header.append(&collapse_btn);
+
+    panel.append(&header);
     panel.append(&body);
 
-    (panel, active_badge)
+    let scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::External)
+        .vscrollbar_policy(PolicyType::Never)
+        .propagate_natural_width(false)
+        .propagate_natural_height(true)
+        .min_content_width(0)
+        .width_request(880)
+        .margin_top(8)
+        .hexpand(true)
+        .vexpand(false)
+        .child(&panel)
+        .build();
+    scroll.add_css_class("custom-inline-panel");
+    if is_custom_active {
+        scroll.add_css_class("custom-inline-panel-active");
+    }
+    scroll.set_overflow(gtk4::Overflow::Hidden);
+
+    (scroll, active_badge)
 }
 
 #[cfg(test)]

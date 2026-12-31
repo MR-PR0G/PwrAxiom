@@ -340,6 +340,24 @@ impl ProfileRegistry {
             .iter()
             .any(|d| d == "power-profiles-daemon");
 
+        // Warn honestly about competing power daemons that may override manual tuning.
+        for daemon in &caps.active_daemons {
+            if matches!(
+                daemon.as_str(),
+                "tlp" | "auto-cpufreq" | "tuned" | "system76-power"
+            ) {
+                report.warnings.push(format!(
+                    "Active daemon '{}' may override CPU/EPP/Turbo changes. Consider disabling it if values revert.",
+                    daemon
+                ));
+            } else if daemon == "power-profiles-daemon" && profile == Profile::Custom {
+                report.warnings.push(
+                    "power-profiles-daemon is active; external switches may override Custom EPP/governor settings."
+                        .to_string(),
+                );
+            }
+        }
+
         if ppd_active && caps.has_powerprofilesctl && profile != Profile::Custom {
             let ppd_target = match profile {
                 Profile::Performance => "performance",

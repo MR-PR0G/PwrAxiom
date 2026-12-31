@@ -630,23 +630,25 @@ fn main() -> ExitCode {
         let window = gtk4::ApplicationWindow::builder()
             .application(app)
             .title("Power Axiom")
-            .default_width(980)
-            .default_height(720)
+            .default_width(908)
+            .resizable(false)
             .build();
+        window.set_size_request(908, -1);
 
         let rx = receiver.borrow_mut().take().expect("App activated twice?");
 
-        let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
-        // Centered max natural width on wide monitors; fills height cleanly so
-        // the Monitoring Dashboard grows vertically while Custom Setup stays compact.
-        root_box.set_halign(gtk4::Align::Fill);
-        root_box.set_valign(gtk4::Align::Fill);
-        root_box.set_hexpand(true);
-        root_box.set_vexpand(true);
-        root_box.set_margin_top(4);
-        root_box.set_margin_bottom(4);
-        root_box.set_margin_start(16);
-        root_box.set_margin_end(16);
+        let root_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        // Compact floating utility panel: hugs natural height so toggling Customize
+        // expands and collapses the window smoothly without dead empty space.
+        root_box.set_halign(gtk4::Align::Center);
+        root_box.set_valign(gtk4::Align::Start);
+        root_box.set_width_request(880);
+        root_box.set_hexpand(false);
+        root_box.set_vexpand(false);
+        root_box.set_margin_top(8);
+        root_box.set_margin_bottom(10);
+        root_box.set_margin_start(14);
+        root_box.set_margin_end(14);
 
         let dashboard_widget = ui::dashboard::create(rx);
         root_box.append(&dashboard_widget);
