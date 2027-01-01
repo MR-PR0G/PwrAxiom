@@ -637,11 +637,15 @@ fn main() -> ExitCode {
     )));
     println!("Hardware probe initialized. Starting GUI...");
 
+    let window_slot: Rc<RefCell<Option<gtk4::ApplicationWindow>>> =
+        Rc::new(RefCell::new(None));
+
     let app = Application::builder()
         .application_id("com.pwraxiom.monitor")
         .build();
 
     app.connect_startup(|_| {
+        gtk4::Window::set_default_icon_name("pwraxiom");
         let provider = CssProvider::new();
         provider.load_from_data(include_str!("ui/style.css"));
         if let Some(display) = gdk::Display::default() {
@@ -651,9 +655,16 @@ fn main() -> ExitCode {
                 gtk4::STYLE_PROVIDER_PRIORITY_APPLICATION,
             );
         }
+        ui::tray::init();
     });
 
     app.connect_activate(move |app| {
+        let has_window = window_slot.borrow().as_ref().is_some();
+        if has_window {
+            ui::tray::present_window();
+            return;
+        }
+
         let window = gtk4::ApplicationWindow::builder()
             .application(app)
             .title("Power Axiom")
@@ -661,6 +672,7 @@ fn main() -> ExitCode {
             .resizable(false)
             .build();
         window.set_size_request(908, -1);
+        window.set_icon_name(Some("pwraxiom"));
 
         let rx = receiver.borrow_mut().take().expect("App activated twice?");
 
@@ -693,8 +705,16 @@ fn main() -> ExitCode {
         window.connect_visible_notify(|w| {
             ui::dashboard::set_gui_active(w.is_active() && w.is_visible());
         });
+        window.connect_close_request(|win| {
+            if ui::tray::should_hide_on_close() {
+                win.set_visible(false);
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
         ui::tray::register_window(&window);
-        ui::tray::init();
+        window_slot.borrow_mut().replace(window.clone());
         window.present();
     });
 

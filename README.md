@@ -4,7 +4,7 @@
 
 Stop juggling `cpupower`, `powerprofilesctl`, `nvidia-smi`, `powertop`, `iw`, and brittle scripts. **Power Axiom** puts CPU limits, Intel/AMD power caps, undervolting, GPU telemetry, battery thresholds, safe memory cleanup, and automatic per-app performance switching into one fast **Rust + GTK4** window — plus a headless `--daemon` (`Axiom Guardian`) and CLI.
 
-![Version](https://img.shields.io/badge/Version-0.6.1-0a84ff.svg)
+![Version](https://img.shields.io/badge/Version-0.6.2-0a84ff.svg)
 ![Platform](https://img.shields.io/badge/Platform-Linux%20x86__64-lightgrey.svg)
 ![GTK](https://img.shields.io/badge/GUI-GTK4-green.svg)
 ![Rust](https://img.shields.io/badge/Language-Rust-orange.svg)
@@ -40,7 +40,7 @@ curl -fsSL https://raw.githubusercontent.com/MR-PR0G/PwrAxiom/main/install.sh | 
 - **Safe by Default** — saves a baseline snapshot before your first tweak with one-click restore (including CPU online state, USB power, per-disk I/O schedulers, RAPL and more); bounds undervolting to `-70..0 mV` with BIOS/Plundervolt lock detection; never parks `cpu0`; detects competing daemons (`power-profiles-daemon`, `tlp`, `tuned`, `tuned-ppd`, `auto-cpufreq`, `system76-power`, `cpupower`, `laptop-mode`, `nvidia-powerd`, `thermald`) and blocks partial applies with a one-click **Stop & Apply** action instead of fighting them silently.
 - **Zero-Freeze Memory Optimizer** — runs clean cache reclaim at idle priority (`ionice -c3 nice -n 19`) with dirty-write guards and strict timeouts. Never calls global `sync`, `swapoff -a`, or `compact_memory` (which can stall FUSE/network/Btrfs desktops); Deep Clean refuses Btrfs/FUSE/network/overlay/ZFS mounts and high memory pressure with a clear safety message.
 - **Ultra-Light `Axiom Guardian` Daemon** — headless background service for automatic AC/Battery switching, low-battery saver, per-app performance boost, thermal/resource alerts (with day-grouped history and safe Stop/Force Kill), and zero GTK4 overhead.
-- **Modern Bento / Material 3 UI** — deep dark & frosted light themes, 1 Hz live telemetry with smooth analog interpolation, 5-button 3D dock (`Ultra Save | Save | Balanced | Performance | Custom`), 3 equal zero-scroll `Custom Setup` tabs, inline 2-column Settings, system tray Quick Profile menu (all 5 profiles including Custom), and full `Presets` support (*Silent Coding*, *Gaming*, *Long Travel*).
+- **Modern Bento / Material 3 UI** — deep dark & frosted light themes, 1 Hz live telemetry with smooth analog interpolation, 5-button 3D dock (`Ultra Save | Save | Balanced | Performance | Custom`), 3 equal zero-scroll `Custom Setup` tabs, inline 2-column Settings, a fast system tray with Quick Profile menu (all 5 profiles including Custom), close-to-tray behavior, single-instance restore, and full `Presets` support (*Silent Coding*, *Gaming*, *Long Travel*).
 
 ---
 
@@ -76,15 +76,14 @@ systemctl --user enable --now pwraxiom-daemon.service
 
 ---
 
-## ✨ What's New in v0.6.1
+## ✨ What's New in v0.6.2
 
-- **Stop & Apply for conflicting services** — when `power-profiles-daemon`, TLP, tuned, auto-cpufreq or another competing daemon is active, the conflict dialog now offers a one-click **Stop Service(s) & Apply** action that reuses the current sudo/Polkit authentication and retries the profile automatically.
-- **Complete all-profile control** — CPU core caps are restored when leaving Custom/Ultra Save, Custom-only settings are reset on every other profile, and EPP/Turbo/RAPL/GPU/USB/battery/I/O settings are applied or verified consistently.
-- **Transactional apply and safer baseline** — failed or mismatched steps never mark a profile active; reapply state is cleaned up on failure; baseline restore now covers online CPU state, USB power/control, both EPB sysfs paths, and per-disk I/O schedulers.
-- **Memory Boost Stage 2 safety** — Deep Clean refuses Btrfs/FUSE/network/overlay/ZFS mounts and high memory pressure with a clear message instead of hanging; helper never calls `sync` or `drop_caches=3`.
-- **Hardened execution** — strict timeouts, process-group kill, non-blocking output pipes, batched service probes, validated shell inputs, and offline-CPU handling in the privileged helper.
-- **Tray Quick Profile menu** — left click shows/hides the window; right click opens the menu with all five profiles, including **Custom Setup**.
-- **Release polish** — AppImage launcher runs as the desktop user, CLI version strings come from `Cargo.toml`, installer banners/version updated, and README artwork refreshed.
+- **Tray icon that always renders** — the StatusNotifierItem now embeds a crisp 128×128 ARGB32 icon directly (and the installer ships a matching 256px hicolor icon), so lightweight tray hosts such as Noctalia show it immediately instead of depending on a system icon-theme path.
+- **Close to tray** — closing the window hides it to the tray instead of quitting. Left-click toggles the window, right-click opens **Show / Hide**, **Quick Profile** (all 5 profiles including **Custom Setup**), **Settings**, and **Quit Power Axiom**. If no tray host is available, closing still exits normally.
+- **Fast, robust tray registration** — watcher registration is checked with a reply, retries every second, and re-registers immediately when the StatusNotifierWatcher appears or restarts. Tray availability is tracked so the window only hides when a working tray is present.
+- **Single-instance restore & Wayland focus** — launching Power Axiom again while it is hidden restores the existing window instead of crashing; `ProvideXdgActivationToken` is implemented so tray clicks and menu actions can focus the window on Wayland/Niri.
+- **New application icon** — refreshed 1024px app icon, 256px hicolor install icon, embedded tray artwork, and `StartupWMClass` desktop matching.
+- **Previous v0.6.1 highlights** — Stop & Apply for conflicting services, transactional profile applies, safer baseline/memory cleanup, hardened helper execution, and tray Custom profile support.
 
 ---
 

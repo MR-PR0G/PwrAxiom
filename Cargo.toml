@@ -1,6 +1,6 @@
 [package]
 name = "power_axiom"
-version = "0.6.1"
+version = "0.6.2"
 edition = "2021"
 authors = ["MrProg <https://github.com/MR-PR0G>"]
 

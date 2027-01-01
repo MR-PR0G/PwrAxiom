@@ -2,6 +2,7 @@ use std::cell::RefCell;
 use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Sender};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use dbus::arg::{PropMap, RefArg, Variant};
@@ -22,7 +23,11 @@ const PEER_IFACE: &str = "org.freedesktop.DBus.Peer";
 const WATCHER_DEST: &str = "org.kde.StatusNotifierWatcher";
 const WATCHER_PATH: &str = "/StatusNotifierWatcher";
 const ICON_NAME: &str = "pwraxiom";
-const ICON_THEME_PATH: &str = "/usr/share/icons/hicolor/256x256/apps";
+const ICON_THEME_PATH: &str = "";
+const TRAY_ICON_WIDTH: i32 = 128;
+const TRAY_ICON_HEIGHT: i32 = 128;
+const TRAY_ICON_ARGB: &[u8] = include_bytes!("tray_icon.argb");
+const REGISTER_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 const SNI_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object Introspection 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd">
 <node>
@@ -55,6 +60,7 @@ const SNI_XML: &str = r#"<!DOCTYPE node PUBLIC "-//freedesktop//DTD D-BUS Object
     <method name="Activate"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
     <method name="SecondaryActivate"><arg name="x" type="i" direction="in"/><arg name="y" type="i" direction="in"/></method>
     <method name="Scroll"><arg name="delta" type="i" direction="in"/><arg name="orientation" type="s" direction="in"/></method>
+    <method name="ProvideXdgActivationToken"><arg name="token" type="s" direction="in"/></method>
   </interface>
 </node>"#;
 
@@ -150,6 +156,9 @@ type LayoutChildren = Vec<Variant<Box<dyn RefArg>>>;
 type LayoutItem = (i32, PropMap, LayoutChildren);
 
 static TRAY_INIT: AtomicBool = AtomicBool::new(false);
+static TRAY_AVAILABLE: AtomicBool = AtomicBool::new(false);
+static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+static ACTIVATION_TOKEN: Mutex<Option<String>> = Mutex::new(None);
 
 thread_local! {
     static MAIN_WINDOW: RefCell<Option<glib::WeakRef<ApplicationWindow>>> = const { RefCell::new(None) };
@@ -170,16 +179,46 @@ fn with_window<R>(f: impl FnOnce(&ApplicationWindow) -> R) -> Option<R> {
     })
 }
 
+fn present_window_inner(win: &ApplicationWindow) {
+    if let Some(token) = take_activation_token() {
+        win.set_startup_id(&token);
+    }
+    win.unminimize();
+    win.present();
+}
+
+fn take_activation_token() -> Option<String> {
+    ACTIVATION_TOKEN.lock().ok().and_then(|mut slot| slot.take())
+}
+
 pub fn present_window() {
-    let _ = with_window(|win| win.present());
+    let _ = with_window(present_window_inner);
 }
 
 pub fn toggle_window() {
     let _ = with_window(|win| {
         if win.is_visible() && win.is_active() {
+            let _ = take_activation_token();
             win.set_visible(false);
         } else {
-            win.present();
+            present_window_inner(win);
+        }
+    });
+}
+
+pub fn is_available() -> bool {
+    TRAY_AVAILABLE.load(Ordering::SeqCst)
+}
+
+pub fn should_hide_on_close() -> bool {
+    is_available() && !QUIT_REQUESTED.load(Ordering::SeqCst)
+}
+
+fn quit_application() {
+    QUIT_REQUESTED.store(true, Ordering::SeqCst);
+    let _ = with_window(|win| {
+        if let Some(app) = win.application() {
+            app.quit();
         }
     });
 }
@@ -200,13 +239,7 @@ fn handle_command(cmd: TrayCommand) {
                 ))
             });
         }
-        TrayCommand::Quit => {
-            let _ = with_window(|win| {
-                if let Some(app) = win.application() {
-                    app.quit();
-                }
-            });
-        }
+        TrayCommand::Quit => quit_application(),
     }
 }
 
@@ -254,6 +287,18 @@ fn empty_pixmaps() -> Variant<Box<dyn RefArg>> {
     Variant(Box::new(IconPixmap::new()) as Box<dyn RefArg>)
 }
 
+fn icon_pixmaps() -> IconPixmap {
+    vec![(
+        TRAY_ICON_WIDTH,
+        TRAY_ICON_HEIGHT,
+        TRAY_ICON_ARGB.to_vec(),
+    )]
+}
+
+fn icon_pixmap_variant() -> Variant<Box<dyn RefArg>> {
+    Variant(Box::new(icon_pixmaps()) as Box<dyn RefArg>)
+}
+
 fn sni_properties() -> PropMap {
     let mut props = PropMap::new();
     props.insert("Category".to_string(), v_str("SystemServices"));
@@ -263,7 +308,7 @@ fn sni_properties() -> PropMap {
     props.insert("WindowId".to_string(), v_i32(0));
     props.insert("IconThemePath".to_string(), v_str(ICON_THEME_PATH));
     props.insert("IconName".to_string(), v_str(ICON_NAME));
-    props.insert("IconPixmap".to_string(), empty_pixmaps());
+    props.insert("IconPixmap".to_string(), icon_pixmap_variant());
     props.insert("OverlayIconName".to_string(), v_str(""));
     props.insert("OverlayIconPixmap".to_string(), empty_pixmaps());
     props.insert("AttentionIconName".to_string(), v_str(""));
@@ -272,10 +317,10 @@ fn sni_properties() -> PropMap {
     props.insert(
         "ToolTip".to_string(),
         Variant(Box::new((
-            String::new(),
-            IconPixmap::new(),
+            ICON_NAME.to_string(),
+            icon_pixmaps(),
             "Power Axiom".to_string(),
-            "Right-click for Quick Profile • Left-click to show/hide".to_string(),
+            "Left-click to show/hide • Right-click for Quick Profile".to_string(),
         )) as Box<dyn RefArg>),
     );
     props.insert("ItemIsMenu".to_string(), v_bool(false));
@@ -514,7 +559,7 @@ fn handle_sni_call(
     msg: &Message,
     interface: &str,
     member: &str,
-    state: &TrayState,
+    state: &mut TrayState,
 ) -> Message {
     match interface {
         PROPS_IFACE => handle_properties(msg, member, SNI_IFACE),
@@ -528,6 +573,22 @@ fn handle_sni_call(
             "SecondaryActivate" => {
                 let _ = state.tx.send(TrayCommand::Show);
                 msg.method_return()
+            }
+            "ProvideXdgActivationToken" => {
+                if let Some(token) = msg.get1::<&str>() {
+                    if !token.is_empty() {
+                        if let Ok(mut slot) = ACTIVATION_TOKEN.lock() {
+                            *slot = Some(token.to_string());
+                        }
+                    }
+                    msg.method_return()
+                } else {
+                    error_reply(
+                        msg,
+                        "org.freedesktop.DBus.Error.InvalidArgs",
+                        "Expected activation token",
+                    )
+                }
             }
             "ContextMenu" | "Scroll" => msg.method_return(),
             _ => error_reply(msg, "org.freedesktop.DBus.Error.UnknownMethod", "Unknown StatusNotifierItem method"),
@@ -626,27 +687,13 @@ fn handle_method_call(conn: &Connection, msg: &Message, state: &mut TrayState) {
 }
 
 fn try_register_with_watcher(conn: &Connection, bus_name: &str) -> bool {
-    let bus_proxy = conn.with_proxy(
-        "org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        Duration::from_secs(1),
-    );
-    let has_owner: Result<(bool,), dbus::Error> =
-        bus_proxy.method_call("org.freedesktop.DBus", "NameHasOwner", (WATCHER_DEST,));
-    match has_owner {
-        Ok((true,)) => {}
-        _ => return false,
-    }
-
-    match Message::new_method_call(
-        WATCHER_DEST,
-        WATCHER_PATH,
+    let watcher_proxy = conn.with_proxy(WATCHER_DEST, WATCHER_PATH, Duration::from_millis(800));
+    let result: Result<(), dbus::Error> = watcher_proxy.method_call(
         "org.kde.StatusNotifierWatcher",
         "RegisterStatusNotifierItem",
-    ) {
-        Ok(msg) => conn.channel().send(msg.append1(bus_name)).is_ok(),
-        Err(_) => false,
-    }
+        (bus_name,),
+    );
+    result.is_ok()
 }
 
 fn run_dbus_service(tx: Sender<TrayCommand>) -> Result<(), dbus::Error> {
@@ -664,11 +711,12 @@ fn run_dbus_service(tx: Sender<TrayCommand>) -> Result<(), dbus::Error> {
     loop {
         if !registered
             && last_attempt
-                .map(|t| t.elapsed() >= Duration::from_secs(5))
+                .map(|t| t.elapsed() >= REGISTER_RETRY_INTERVAL)
                 .unwrap_or(true)
         {
             last_attempt = Some(Instant::now());
             registered = try_register_with_watcher(&conn, &bus_name);
+            TRAY_AVAILABLE.store(registered, Ordering::SeqCst);
         }
 
         match conn
@@ -684,6 +732,8 @@ fn run_dbus_service(tx: Sender<TrayCommand>) -> Result<(), dbus::Error> {
                         .unwrap_or(false) =>
                 {
                     registered = false;
+                    TRAY_AVAILABLE.store(false, Ordering::SeqCst);
+                    last_attempt = None;
                 }
                 _ => {}
             },
@@ -691,6 +741,7 @@ fn run_dbus_service(tx: Sender<TrayCommand>) -> Result<(), dbus::Error> {
             Err(_) => break,
         }
     }
+    TRAY_AVAILABLE.store(false, Ordering::SeqCst);
     Ok(())
 }
 
@@ -728,5 +779,22 @@ mod tests {
             assert!(all_menu_ids().contains(&id));
         }
         assert_eq!(profile_menu_label(Profile::Custom), "Custom Setup");
+    }
+
+    #[test]
+    fn tray_icon_is_embedded_as_valid_argb32_pixmap() {
+        let pixmaps = icon_pixmaps();
+        assert_eq!(pixmaps.len(), 1);
+        let (width, height, data) = &pixmaps[0];
+        assert_eq!(*width, TRAY_ICON_WIDTH);
+        assert_eq!(*height, TRAY_ICON_HEIGHT);
+        assert_eq!(
+            data.len(),
+            (TRAY_ICON_WIDTH * TRAY_ICON_HEIGHT * 4) as usize
+        );
+        let center = ((TRAY_ICON_HEIGHT as usize / 2) * TRAY_ICON_WIDTH as usize
+            + TRAY_ICON_WIDTH as usize / 2)
+            * 4;
+        assert!(data[center] > 200, "icon center should be opaque");
     }
 }

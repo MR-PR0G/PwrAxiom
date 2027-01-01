@@ -9,7 +9,7 @@ BLUE='\033[0;34m'
 NC='\033[0m'
 BOLD='\033[1m'
 
-VERSION="0.6.1"
+VERSION="0.6.2"
 
 usage() {
     cat <<EOF
@@ -541,7 +541,10 @@ EOF
     rc-update add local default 2>/dev/null || true
 fi
 
-ICON_SRC="./pwraxiomicon.png"
+ICON_SRC="./packaging/pwraxiom-256.png"
+if [ ! -f "$ICON_SRC" ]; then
+    ICON_SRC="./pwraxiomicon.png"
+fi
 ICON_DEST="/usr/share/icons/hicolor/256x256/apps/pwraxiom.png"
 if [ -f "$ICON_SRC" ]; then
     echo -e "${BLUE}Installing application icon...${NC}"
@@ -551,7 +554,7 @@ if [ -f "$ICON_SRC" ]; then
         gtk-update-icon-cache -f -t /usr/share/icons/hicolor 2>/dev/null || true
     fi
 else
-    echo -e "${YELLOW}Warning: Icon file pwraxiomicon.png not found. Skipping icon copy.${NC}"
+    echo -e "${YELLOW}Warning: Icon file packaging/pwraxiom-256.png not found. Skipping icon copy.${NC}"
 fi
 
 echo -e "${BLUE}Creating Desktop Entry shortcut...${NC}"
@@ -567,6 +570,7 @@ Icon=pwraxiom
 Terminal=false
 Categories=System;Monitor;GTK;
 StartupNotify=true
+StartupWMClass=com.pwraxiom.monitor
 EOF
 
 chmod 644 "$DESKTOP_ENTRY"
