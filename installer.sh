@@ -9,7 +9,7 @@ BLUE='\033[0;34m'
 NC='\033[0m'
 BOLD='\033[1m'
 
-VERSION="0.5.2"
+VERSION="0.6.1"
 
 usage() {
     cat <<EOF
@@ -67,11 +67,11 @@ done
 
 if [ "$MODE" = "uninstall" ]; then
     echo -e "${BLUE}${BOLD}=========================================${NC}"
-    echo -e "${BLUE}${BOLD}      Power Axiom Uninstaller v0.5.2     ${NC}"
+    echo -e "${BLUE}${BOLD}      Power Axiom Uninstaller v${VERSION}     ${NC}"
     echo -e "${BLUE}${BOLD}=========================================${NC}"
 else
     echo -e "${BLUE}${BOLD}=========================================${NC}"
-    echo -e "${BLUE}${BOLD}       Power Axiom Installer v0.5.2      ${NC}"
+    echo -e "${BLUE}${BOLD}       Power Axiom Installer v${VERSION}      ${NC}"
     echo -e "${BLUE}${BOLD}=========================================${NC}"
 fi
 

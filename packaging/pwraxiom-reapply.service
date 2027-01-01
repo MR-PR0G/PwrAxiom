@@ -8,7 +8,7 @@ Type=oneshot
 ExecStartPre=-/bin/sh -c 'modprobe msr 2>/dev/null || true; [ -w /sys/module/msr/parameters/allow_writes ] && echo on > /sys/module/msr/parameters/allow_writes 2>/dev/null || true'
 ExecStart=/usr/local/bin/pwraxiom --reapply
 RemainAfterExit=yes
-TimeoutStartSec=60
+TimeoutStartSec=120
 
 [Install]
 WantedBy=multi-user.target

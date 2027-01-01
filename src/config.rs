@@ -174,6 +174,16 @@ pub fn save_aspm_status(status: &str) -> std::io::Result<()> {
     save_cached_status("aspm_status", status)
 }
 
+/// Cached result of the NVIDIA power-limit write probe: "unsupported" when
+/// the driver reports that changing the limit is not supported.
+pub fn load_nvidia_pl_status() -> Option<String> {
+    load_cached_status("nvidia_pl_status")
+}
+
+pub fn save_nvidia_pl_status(status: &str) -> std::io::Result<()> {
+    save_cached_status("nvidia_pl_status", status)
+}
+
 pub fn save_automation(cfg: &AutomationConfig) {
     if let Ok(json) = serde_json::to_string_pretty(cfg) {
         let _ = fs::write(config_dir().join(AUTOMATION_FILE), json);

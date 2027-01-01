@@ -20,6 +20,8 @@ pub struct MemoryStats {
     pub swap_free_mb: f64,
     pub psi_some_avg10: Option<f64>,
     pub fuse_mount_count: usize,
+    pub shmem_mb: f64,
+    pub deep_boost_blockers: Vec<String>,
 }
 
 impl MemoryStats {
@@ -28,7 +30,10 @@ impl MemoryStats {
     }
 
     pub fn estimated_reclaimable_mb(&self) -> f64 {
-        (self.buffers_mb + self.cached_mb + self.reclaimable_mb).max(0.0)
+        (self.buffers_mb + self.cached_mb + self.reclaimable_mb
+            - self.shmem_mb
+            - self.dirty_pending_mb())
+        .max(0.0)
     }
 
     pub fn dirty_pending_mb(&self) -> f64 {
@@ -61,6 +66,7 @@ impl MemoryStats {
                 "Writeback:" => s.writeback_mb = mb,
                 "SwapTotal:" => s.swap_total_mb = mb,
                 "SwapFree:" => s.swap_free_mb = mb,
+                "Shmem:" => s.shmem_mb = mb,
                 _ => {}
             }
         }
@@ -81,19 +87,11 @@ impl MemoryStats {
     }
 
     pub fn count_fuse_or_net_mounts(mounts_content: &str) -> usize {
-        mounts_content
-            .lines()
-            .filter(|line| {
-                let mut cols = line.split_whitespace();
-                let _src = cols.next();
-                let _dst = cols.next();
-                let Some(fstype) = cols.next() else {
-                    return false;
-                };
-                fstype.starts_with("fuse.")
-                    || matches!(fstype, "fuse" | "nfs" | "nfs4" | "cifs" | "smbfs" | "sshfs")
-            })
-            .count()
+        analyze_mounts(mounts_content).fuse_net()
+    }
+
+    pub fn deep_boost_blockers_from_mounts(mounts_content: &str) -> Vec<String> {
+        analyze_mounts(mounts_content).deep_boost_blockers()
     }
 
     pub fn read() -> Self {
@@ -103,11 +101,73 @@ impl MemoryStats {
         s.psi_some_avg10 = fs::read_to_string("/proc/pressure/memory")
             .ok()
             .and_then(|c| Self::parse_psi_some_avg10(&c));
-        s.fuse_mount_count = fs::read_to_string("/proc/mounts")
-            .map(|c| Self::count_fuse_or_net_mounts(&c))
-            .unwrap_or(0);
+        if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+            let summary = analyze_mounts(&mounts);
+            s.fuse_mount_count = summary.fuse_net();
+            s.deep_boost_blockers = summary.deep_boost_blockers();
+        }
         s
     }
+}
+
+
+#[derive(Debug, Clone, Default)]
+struct MountSummary {
+    fuse: usize,
+    net: usize,
+    btrfs: usize,
+    overlay: usize,
+    zfs: usize,
+}
+
+impl MountSummary {
+    fn fuse_net(&self) -> usize {
+        self.fuse + self.net
+    }
+
+    fn deep_boost_blockers(&self) -> Vec<String> {
+        let mut blockers = Vec::new();
+        if self.fuse > 0 {
+            blockers.push(format!("FUSE ({} mounts)", self.fuse));
+        }
+        if self.net > 0 {
+            blockers.push(format!("network ({} mounts)", self.net));
+        }
+        if self.btrfs > 0 {
+            blockers.push(format!("Btrfs ({} mounts)", self.btrfs));
+        }
+        if self.overlay > 0 {
+            blockers.push(format!("overlay ({} mounts)", self.overlay));
+        }
+        if self.zfs > 0 {
+            blockers.push(format!("ZFS ({} mounts)", self.zfs));
+        }
+        blockers
+    }
+}
+
+fn analyze_mounts(mounts_content: &str) -> MountSummary {
+    let mut out = MountSummary::default();
+    for line in mounts_content.lines() {
+        let mut cols = line.split_whitespace();
+        let _src = cols.next();
+        let _dst = cols.next();
+        let Some(fstype) = cols.next() else {
+            continue;
+        };
+        if fstype == "fuse" || fstype.starts_with("fuse.") {
+            out.fuse += 1;
+        } else if matches!(fstype, "nfs" | "nfs4" | "cifs" | "smbfs" | "sshfs") {
+            out.net += 1;
+        } else if fstype == "btrfs" {
+            out.btrfs += 1;
+        } else if fstype == "overlay" {
+            out.overlay += 1;
+        } else if fstype == "zfs" {
+            out.zfs += 1;
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -137,7 +197,7 @@ impl BoostReport {
             "Only clean unreferenced caches were released; active apps were not touched."
         };
         format!(
-            "Safe cache cleanup completed.\n\n• Available: {:.0} MB → {:.0} MB\n• Page/Slab Cache: {:.0} MB → {:.0} MB (reclaimed {:.0} MB)\n\n{}",
+            "Cache cleanup completed.\n\n• Available: {:.0} MB → {:.0} MB\n• Page/Slab Cache: {:.0} MB → {:.0} MB (reclaimed {:.0} MB)\n\n{}",
             self.before_available_mb,
             self.after_available_mb,
             self.before_cache_mb,
@@ -172,7 +232,7 @@ pub fn build_drop_caches_script(level: u8) -> String {
         _ => 1,
     };
     format!(
-        "if command -v ionice >/dev/null 2>&1; then \
+        "if command -v ionice >/dev/null 2>&1 && command -v nice >/dev/null 2>&1; then \
             timeout 10 ionice -c3 nice -n 19 sh -c 'echo {lvl} > /proc/sys/vm/drop_caches'; \
          elif command -v nice >/dev/null 2>&1; then \
             timeout 10 nice -n 19 sh -c 'echo {lvl} > /proc/sys/vm/drop_caches'; \
@@ -182,9 +242,32 @@ pub fn build_drop_caches_script(level: u8) -> String {
     )
 }
 
+fn deep_boost_safety_error(stats: &MemoryStats) -> Result<(), ExecError> {
+    check_dirty_safety(stats)?;
+    if !stats.deep_boost_blockers.is_empty() {
+        return Err(ExecError::Failed(format!(
+            "Deep Clean (Stage 2) was skipped to protect system stability: {} detected. Global dentry/inode cache dropping (drop_caches=2) can block in the kernel on these mounts. Use Safe Clean instead, or close those mounts/filesystems before retrying.",
+            stats.deep_boost_blockers.join(", ")
+        )));
+    }
+    if let Some(psi) = stats.psi_some_avg10 {
+        if psi > 25.0 {
+            return Err(ExecError::Failed(format!(
+                "Deep Clean (Stage 2) was skipped: memory pressure is high ({:.1}% PSI). Try again when the system is less busy.",
+                psi
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn run_cache_level(level: u8, sudo_password: Option<&str>) -> Result<BoostReport, ExecError> {
     let before = MemoryStats::read();
-    check_dirty_safety(&before)?;
+    if level >= 2 {
+        deep_boost_safety_error(&before)?;
+    } else {
+        check_dirty_safety(&before)?;
+    }
     let script = build_drop_caches_script(level);
 
     match sudo_password {
@@ -271,6 +354,52 @@ tmpfs /tmp tmpfs rw 0 0
     fn parses_psi_memory_pressure() {
         let sample = "some avg10=1.25 avg60=0.40 avg300=0.10 total=99\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n";
         assert_eq!(MemoryStats::parse_psi_some_avg10(sample), Some(1.25));
+    }
+
+    #[test]
+    fn estimates_clean_reclaimable_excluding_shmem_and_dirty() {
+        let sample = "\
+MemTotal: 16384000 kB
+MemFree: 4096000 kB
+MemAvailable: 10240000 kB
+Buffers: 65536 kB
+Cached: 4096000 kB
+SReclaimable: 524288 kB
+Shmem: 524288 kB
+Dirty: 102400 kB
+Writeback: 0 kB
+";
+        let s = MemoryStats::parse_meminfo(sample);
+        let expected: f64 = (64.0_f64 + 4000.0 + 512.0 - 512.0 - 100.0).max(0.0);
+        assert!((s.estimated_reclaimable_mb() - expected).abs() < 1.0);
+    }
+
+    #[test]
+    fn deep_boost_is_blocked_on_btrfs_fuse_overlay_and_network() {
+        let mounts = "\
+/dev/nvme0n1p2 / btrfs rw 0 0
+capy-drive /home/u/drive fuse.capydrive rw 0 0
+server:/export /mnt/data nfs4 rw 0 0
+overlay /var/lib/docker/overlay2/merged overlay rw 0 0
+tmpfs /tmp tmpfs rw 0 0
+";
+        let blockers = MemoryStats::deep_boost_blockers_from_mounts(mounts);
+        assert!(blockers.iter().any(|b| b.starts_with("Btrfs")));
+        assert!(blockers.iter().any(|b| b.starts_with("FUSE")));
+        assert!(blockers.iter().any(|b| b.starts_with("network")));
+        assert!(blockers.iter().any(|b| b.starts_with("overlay")));
+        assert_eq!(MemoryStats::count_fuse_or_net_mounts(mounts), 2);
+    }
+
+    #[test]
+    fn deep_boost_safety_allows_clean_ext4_like_mounts() {
+        let mut stats = MemoryStats::default();
+        stats.deep_boost_blockers = MemoryStats::deep_boost_blockers_from_mounts(
+            "/dev/sda1 / ext4 rw 0 0
+tmpfs /tmp tmpfs rw 0 0
+",
+        );
+        assert!(deep_boost_safety_error(&stats).is_ok());
     }
 
     #[test]

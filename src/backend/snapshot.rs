@@ -71,6 +71,14 @@ pub struct SystemBaseline {
     pub hwp_dynamic_boost: Option<u8>,
     #[serde(default)]
     pub intel_energy_efficiency: Option<u8>,
+    #[serde(default)]
+    pub online_cpus: Option<Vec<usize>>,
+    #[serde(default)]
+    pub cpu_count: Option<usize>,
+    #[serde(default)]
+    pub usb_power_control: Option<Vec<(String, String)>>,
+    #[serde(default)]
+    pub io_schedulers: Option<Vec<(String, String)>>,
 }
 
 fn read_trimmed(path: &Path) -> Option<String> {
@@ -141,22 +149,12 @@ fn read_first_amd_gpu_dpm() -> Option<String> {
 
 fn read_wifi_power_save() -> Option<String> {
     let iw = crate::backend::hardware::iw_binary();
-    let dev_out = std::process::Command::new(iw).arg("dev").output().ok()?;
-    if !dev_out.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&dev_out.stdout);
+    let stdout = crate::backend::executor::execute_command(iw, &["dev"]).ok()?;
     let iface = stdout
         .lines()
         .find_map(|line| line.trim().strip_prefix("Interface ").map(str::trim))?;
-    let ps_out = std::process::Command::new(iw)
-        .args(["dev", iface, "get", "power_save"])
-        .output()
-        .ok()?;
-    if !ps_out.status.success() {
-        return None;
-    }
-    let ps_stdout = String::from_utf8_lossy(&ps_out.stdout);
+    let ps_stdout =
+        crate::backend::executor::execute_command(iw, &["dev", iface, "get", "power_save"]).ok()?;
     ps_stdout.lines().find_map(|line| {
         let val = line.trim().strip_prefix("Power save:")?.trim();
         matches!(val, "on" | "off").then(|| val.to_string())
@@ -164,14 +162,8 @@ fn read_wifi_power_save() -> Option<String> {
 }
 
 fn read_ppd_profile() -> Option<String> {
-    let out = std::process::Command::new("powerprofilesctl")
-        .arg("get")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let val = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let val = crate::backend::executor::execute_command("powerprofilesctl", &["get"]).ok()?;
+    let val = val.trim().to_string();
     if val.is_empty() {
         None
     } else {
@@ -183,6 +175,11 @@ fn read_intel_epb() -> Option<u8> {
     read_trimmed(Path::new(
         "/sys/devices/system/cpu/cpu0/power/energy_perf_bias",
     ))
+    .or_else(|| {
+        read_trimmed(Path::new(
+            "/sys/devices/system/cpu/cpu0/cpufreq/energy_perf_bias",
+        ))
+    })
     .and_then(|s| s.parse().ok())
 }
 
@@ -203,6 +200,41 @@ fn read_first_io_scheduler() -> Option<String> {
         }
     }
     None
+}
+
+fn read_usb_power_controls() -> Option<Vec<(String, String)>> {
+    let entries = fs::read_dir("/sys/bus/usb/devices").ok()?;
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':' | '_'))
+        {
+            continue;
+        }
+        if let Some(val) = read_trimmed(&entry.path().join("power/control")) {
+            out.push((name, val));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    (!out.is_empty()).then_some(out)
+}
+
+fn read_io_schedulers() -> Option<Vec<(String, String)>> {
+    let entries = fs::read_dir("/sys/block").ok()?;
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if !name.starts_with("sd") && !name.starts_with("nvme") && !name.starts_with("vd") {
+            continue;
+        }
+        if let Some(raw) = read_trimmed(&entry.path().join("queue/scheduler")) {
+            out.push((name, parse_active_policy(raw)));
+        }
+    }
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    (!out.is_empty()).then_some(out)
 }
 
 /// Captures the current system power-tuning baseline from sysfs/procfs.
@@ -247,6 +279,10 @@ pub fn capture() -> SystemBaseline {
             .and_then(|s| s.parse().ok()),
         intel_energy_efficiency: read_trimmed(Path::new(ENERGY_EFFICIENCY_PATH))
             .and_then(|s| s.parse().ok()),
+        online_cpus: Some(crate::backend::hardware::online_cpu_ids()),
+        cpu_count: Some(crate::backend::hardware::cpu_sysfs_ids_public().len()),
+        usb_power_control: read_usb_power_controls(),
+        io_schedulers: read_io_schedulers(),
     }
 }
 
@@ -254,17 +290,8 @@ pub fn baseline_path() -> PathBuf {
     crate::config::config_dir().join("baseline.json")
 }
 
-pub fn previous_path() -> PathBuf {
-    crate::config::config_dir().join("previous_state.json")
-}
-
 pub fn load() -> Option<SystemBaseline> {
     let content = fs::read_to_string(baseline_path()).ok()?;
-    serde_json::from_str(&content).ok()
-}
-
-pub fn load_previous() -> Option<SystemBaseline> {
-    let content = fs::read_to_string(previous_path()).ok()?;
     serde_json::from_str(&content).ok()
 }
 
@@ -312,28 +339,22 @@ fn merge_missing_fields(existing: SystemBaseline, current: &SystemBaseline) -> S
     serde_json::from_value(existing_val).unwrap_or(existing)
 }
 
-/// Captures and overwrites `previous_state.json` with the current system state.
-pub fn save_previous() -> SystemBaseline {
-    let state = capture();
-    let path = previous_path();
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(&state) {
-        let _ = fs::write(path, json);
-    }
-    state
+fn sh_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 fn push_single_write(out: &mut String, path: &str, value: &str) {
+    let quoted_path = sh_quote(path);
     out.push_str(&format!(
-        "[ -w '{path}' ] && printf '%s\\n' '{value}' > '{path}' || true\n"
+        "[ -w {quoted_path} ] && printf '%s\\n' {} > {quoted_path} || true\n",
+        sh_quote(value)
     ));
 }
 
 fn push_glob_write(out: &mut String, glob: &str, value: &str) {
     out.push_str(&format!(
-        "for f in {glob}; do [ -w \"$f\" ] && printf '%s\\n' '{value}' > \"$f\" || true; done\n"
+        "for f in {glob}; do [ -w \"$f\" ] && printf '%s\\n' {} > \"$f\" || true; done\n",
+        sh_quote(value)
     ));
 }
 
@@ -380,8 +401,8 @@ pub fn build_restore_script(b: &SystemBaseline) -> String {
     if let Some(ref wifi) = b.wifi_power_save {
         let iw = crate::backend::hardware::iw_binary();
         script.push_str(&format!(
-            "IW={}; [ -x \"$IW\" ] || IW=iw; if command -v \"$IW\" >/dev/null 2>&1; then for iface in $($IW dev 2>/dev/null | awk '$1==\"Interface\"{{print $2}}'); do \"$IW\" dev \"$iface\" set power_save '{}' 2>/dev/null || true; done; fi\n",
-            iw, wifi
+            "IW={}; [ -x \"$IW\" ] || IW=iw; if command -v \"$IW\" >/dev/null 2>&1; then for iface in $($IW dev 2>/dev/null | awk '$1==\"Interface\"{{print $2}}'); do \"$IW\" dev \"$iface\" set power_save {} 2>/dev/null || true; done; fi\n",
+            iw, sh_quote(wifi)
         ));
     }
     if let Some(sw) = b.swappiness {
@@ -449,6 +470,11 @@ pub fn build_restore_script(b: &SystemBaseline) -> String {
             "/sys/devices/system/cpu/cpu*/power/energy_perf_bias",
             &epb.to_string(),
         );
+        push_glob_write(
+            &mut script,
+            "/sys/devices/system/cpu/cpu*/cpufreq/energy_perf_bias",
+            &epb.to_string(),
+        );
     }
     if let Some(hwp) = b.hwp_dynamic_boost {
         push_single_write(&mut script, HWP_DYNAMIC_BOOST_PATH, &hwp.to_string());
@@ -456,11 +482,56 @@ pub fn build_restore_script(b: &SystemBaseline) -> String {
     if let Some(ee) = b.intel_energy_efficiency {
         push_single_write(&mut script, ENERGY_EFFICIENCY_PATH, &ee.to_string());
     }
-    if let Some(ref sched) = b.io_scheduler {
+    if let Some(ref schedulers) = b.io_schedulers {
+        for (name, sched) in schedulers {
+            if !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':' | '_'))
+            {
+                continue;
+            }
+            let path = format!("/sys/block/{}/queue/scheduler", name);
+            push_single_write(&mut script, &path, sched);
+        }
+    } else if let Some(ref sched) = b.io_scheduler {
         script.push_str(&format!(
-            "for f in /sys/block/sd*/queue/scheduler /sys/block/nvme*/queue/scheduler /sys/block/vd*/queue/scheduler; do [ -w \"$f\" ] && printf '%s\\n' '{}' > \"$f\" || true; done\n",
-            sched
+            "for f in /sys/block/sd*/queue/scheduler /sys/block/nvme*/queue/scheduler /sys/block/vd*/queue/scheduler; do [ -w \"$f\" ] && printf '%s\\n' {} > \"$f\" || true; done\n",
+            sh_quote(sched)
         ));
+    }
+    if let Some(ref controls) = b.usb_power_control {
+        for (name, val) in controls {
+            if !name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | ':' | '_'))
+            {
+                continue;
+            }
+            let path = format!("/sys/bus/usb/devices/{}/power/control", name);
+            push_single_write(&mut script, &path, val);
+        }
+    }
+    if let Some(ref online) = b.online_cpus {
+        let mut ids: std::collections::BTreeSet<usize> = online.iter().copied().collect();
+        if let Some(total) = b.cpu_count {
+            for id in 1..total {
+                ids.insert(id);
+            }
+        }
+        for id in crate::backend::hardware::cpu_sysfs_ids_public() {
+            if id > 0 {
+                ids.insert(id);
+            }
+        }
+        for id in ids {
+            if id == 0 {
+                continue;
+            }
+            let val = if online.contains(&id) { 1 } else { 0 };
+            script.push_str(&format!(
+                "f=/sys/devices/system/cpu/cpu{id}/online; if [ -w \"$f\" ]; then cur=$(cat \"$f\" 2>/dev/null || echo 0); if [ \"$cur\" != \"{val}\" ]; then echo {val} > \"$f\" 2>/dev/null || true; fi; fi\n"
+            ));
+        }
     }
     if let Some(uv) = b.undervolt_mv {
         script.push_str(&format!(
@@ -506,6 +577,10 @@ mod tests {
             undervolt_mv: Some(-50),
             hwp_dynamic_boost: Some(1),
             intel_energy_efficiency: Some(0),
+            online_cpus: Some(vec![0, 1, 2, 3]),
+            cpu_count: Some(4),
+            usb_power_control: Some(vec![("1-1".to_string(), "auto".to_string())]),
+            io_schedulers: Some(vec![("nvme0n1".to_string(), "mq-deadline".to_string())]),
         };
 
         let script = build_restore_script(&baseline);
@@ -533,10 +608,30 @@ mod tests {
         assert!(script.contains("constraint_1_power_limit_uw"));
         assert!(script.contains("nvidia-smi -pl 50"));
         assert!(script.contains("energy_perf_bias"));
+        assert!(script.contains("/sys/devices/system/cpu/cpu*/cpufreq/energy_perf_bias"));
         assert!(script.contains("mq-deadline"));
+        assert!(script.contains("/sys/block/nvme0n1/queue/scheduler"));
         assert!(script.contains("--msr-undervolt"));
         assert!(script.contains(HWP_DYNAMIC_BOOST_PATH));
         assert!(script.contains(ENERGY_EFFICIENCY_PATH));
+        assert!(script.contains("/sys/bus/usb/devices/1-1/power/control"));
+        assert!(script.contains("'auto'"));
+    }
+
+    #[test]
+    fn restore_script_reinstates_online_cpus_and_quotes_values() {
+        let baseline = SystemBaseline {
+            sata_alpm: Some("min_power'; touch /tmp/pwn; '".to_string()),
+            online_cpus: Some(vec![0, 1]),
+            cpu_count: Some(4),
+            ..Default::default()
+        };
+        let script = build_restore_script(&baseline);
+        assert!(script.contains("/sys/devices/system/cpu/cpu2/online"));
+        assert!(script.contains("echo 0 > \"$f\""));
+        assert!(script.contains("/sys/devices/system/cpu/cpu3/online"));
+        assert!(script.contains("min_power'\\''; touch /tmp/pwn; '\\''"));
+        assert!(!script.contains("min_power'; touch /tmp/pwn; '"));
     }
 
     #[test]

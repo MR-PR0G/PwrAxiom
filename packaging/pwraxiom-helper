@@ -44,7 +44,13 @@ case "$cmd" in
             exit 1
         fi
         for f in /sys/devices/system/cpu/cpu*/cpufreq/scaling_governor; do
-            [[ -w "$f" ]] && printf '%s\n' "$val" > "$f"
+            [[ -w "$f" ]] || continue
+            cpu_dir="$(dirname "$(dirname "$f")")"
+            online="$cpu_dir/online"
+            if [[ -r "$online" ]] && [[ "$(<"$online")" != "1" ]]; then
+                continue
+            fi
+            printf '%s\n' "$val" > "$f" || true
         done
         ;;
 
@@ -61,7 +67,13 @@ case "$cmd" in
             exit 1
         fi
         for f in /sys/devices/system/cpu/cpu*/cpufreq/energy_performance_preference; do
-            [[ -w "$f" ]] && printf '%s\n' "$val" > "$f"
+            [[ -w "$f" ]] || continue
+            cpu_dir="$(dirname "$(dirname "$f")")"
+            online="$cpu_dir/online"
+            if [[ -r "$online" ]] && [[ "$(<"$online")" != "1" ]]; then
+                continue
+            fi
+            printf '%s\n' "$val" > "$f" || true
         done
         ;;
 
@@ -194,8 +206,19 @@ case "$cmd" in
 
     drop-caches)
         require_argc 0 "$#"
-        sync
-        printf '3\n' > /proc/sys/vm/drop_caches
+        # Never run global sync or drop_caches=3 here: on FUSE/network/Btrfs
+        # mounts that can stall uninterruptibly. The GUI uses its own gated
+        # Memory Boost implementation; this helper entry is kept only as a
+        # conservative level-1 fallback.
+        dirty_kb="$(awk '/^Dirty:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+        writeback_kb="$(awk '/^Writeback:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)"
+        if [[ "$dirty_kb" =~ ^[0-9]+$ ]] && [[ "$writeback_kb" =~ ^[0-9]+$ ]]; then
+            if (( dirty_kb + writeback_kb > 262144 )); then
+                echo "pwraxiom-helper: too much dirty writeback pending; refusing cache drop" >&2
+                exit 1
+            fi
+        fi
+        printf '1\n' > /proc/sys/vm/drop_caches
         ;;
 
     intel-gpu-max)
@@ -244,14 +267,14 @@ case "$cmd" in
         if ! command -v nvidia-smi >/dev/null 2>&1; then
             exit 0
         fi
-        power_info="$(nvidia-smi -q -d POWER 2>/dev/null || true)"
+        power_info="$(timeout 10 nvidia-smi -q -d POWER 2>/dev/null || true)"
         min_w="$(awk -F: '/Min Power Limit/ { gsub(/[^0-9.]/, "", $2); if ($2 != "") { print int($2 + 0.9999); exit } }' <<< "$power_info")"
         max_w="$(awk -F: '/Max Power Limit/ { gsub(/[^0-9.]/, "", $2); if ($2 != "") { print int($2); exit } }' <<< "$power_info")"
         if is_uint "$min_w" && is_uint "$max_w" && (( max_w >= min_w && min_w > 0 )); then
             clamped="$req"
             (( clamped < min_w )) && clamped="$min_w"
             (( clamped > max_w )) && clamped="$max_w"
-            nvidia-smi -pl "$clamped" >/dev/null
+            timeout 10 nvidia-smi -pl "$clamped" >/dev/null
         else
             echo "pwraxiom-helper: could not determine NVIDIA power limit bounds" >&2
             exit 1

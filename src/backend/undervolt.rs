@@ -267,6 +267,9 @@ pub fn apply_undervolt(mv: i32) -> Result<(), MsrError> {
 
     let mut applied: Vec<(u32, Vec<(u8, i32)>)> = Vec::new();
     for cpu in ids {
+        if !crate::backend::hardware::is_cpu_online(cpu as usize) {
+            continue;
+        }
         let file = match open_msr(cpu) {
             Ok(f) => f,
             Err(MsrError::Permission(msg)) => return Err(MsrError::Permission(msg)),

@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -41,15 +42,20 @@ pub fn is_root() -> bool {
 
 /// Runs a non-privileged command (e.g., `powerprofilesctl set balanced`).
 pub fn execute_command(program: &str, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(program)
+    let child = Command::new(program)
         .args(args)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
         .map_err(|e| format!("Failed to run {}: {}", program, e))?;
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let (status, stdout, stderr) = run_child_streaming(child, Duration::from_secs(10), |_| {})
+        .map_err(|e| e.message())?;
+    let stdout = stdout.trim().to_string();
+    if !status.success() {
         return Err(if stderr.is_empty() {
-            format!("{} exited with {}", program, output.status)
+            format!("{} exited with {}", program, status)
         } else {
             stderr
         });
@@ -81,10 +87,11 @@ fn run_child_streaming(
         }
     });
 
+    let (err_tx, err_rx) = mpsc::channel::<String>();
     let stderr_thread = thread::spawn(move || {
         let mut buf = String::new();
         let _ = BufReader::new(stderr).read_to_string(&mut buf);
-        buf
+        let _ = err_tx.send(buf);
     });
 
     let start = Instant::now();
@@ -107,10 +114,30 @@ fn run_child_streaming(
         }
 
         if start.elapsed() >= timeout {
+            let pid = child.id();
+            let group_kill_ok = Command::new("/bin/kill")
+                .args(["-KILL", "--", &format!("-{}", pid)])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !group_kill_ok {
+                let _ = Command::new("kill")
+                    .args(["-KILL", "--", &format!("-{}", pid)])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
             let _ = child.kill();
-            let _ = child.wait();
-            let _ = stdout_thread.join();
-            let _ = stderr_thread.join();
+            let _ = child.try_wait();
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+            drop(stdout_thread);
+            drop(stderr_thread);
             return Err(ExecError::Failed(format!(
                 "Command timed out after {}s (authentication agent may be unresponsive).",
                 timeout.as_secs()
@@ -120,13 +147,29 @@ fn run_child_streaming(
         thread::sleep(Duration::from_millis(40));
     }
 
-    let _ = stdout_thread.join();
-    while let Ok(line) = rx.try_recv() {
-        on_line(&line);
-        collected_stdout.push_str(&line);
-        collected_stdout.push('\n');
+    let drain_deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let remaining = drain_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(line) => {
+                on_line(&line);
+                collected_stdout.push_str(&line);
+                collected_stdout.push('\n');
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+        }
     }
-    let collected_stderr = stderr_thread.join().unwrap_or_default().trim().to_string();
+    drop(stdout_thread);
+    let collected_stderr = err_rx
+        .recv_timeout(Duration::from_millis(500))
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    drop(stderr_thread);
 
     Ok((status, collected_stdout, collected_stderr))
 }
@@ -196,12 +239,14 @@ pub fn execute_privileged_streaming(
         let child = Command::new("sh")
             .arg("-c")
             .arg(script)
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .process_group(0)
             .spawn()
             .map_err(|e| ExecError::Failed(format!("Failed to spawn shell: {}", e)))?;
         let (status, stdout, stderr) =
-            run_child_streaming(child, Duration::from_secs(30), &mut on_line)?;
+            run_child_streaming(child, Duration::from_secs(120), &mut on_line)?;
         if !status.success() {
             return Err(ExecError::Failed(if stderr.is_empty() {
                 format!("Execution failed with status {}", status)
@@ -220,13 +265,15 @@ pub fn execute_privileged_streaming(
         .arg("sh")
         .arg("-c")
         .arg(script)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .map_err(|_| ExecError::NoPolkitAgent)?;
 
     let (status, stdout, stderr) =
-        run_child_streaming(child, Duration::from_secs(60), &mut on_line)?;
+        run_child_streaming(child, Duration::from_secs(180), &mut on_line)?;
 
     if !status.success() {
         let lower = stderr.to_lowercase();
@@ -278,6 +325,7 @@ pub fn execute_with_sudo_streaming(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        .process_group(0)
         .spawn()
         .map_err(|e| ExecError::Failed(format!("Failed to launch sudo: {}", e)))?;
 
@@ -286,7 +334,7 @@ pub fn execute_with_sudo_streaming(
     }
 
     let (status, stdout, stderr) =
-        run_child_streaming(child, Duration::from_secs(25), &mut on_line)?;
+        run_child_streaming(child, Duration::from_secs(120), &mut on_line)?;
 
     if !status.success() {
         let lower = stderr.to_lowercase();
@@ -333,5 +381,45 @@ mod tests {
         ));
         assert!(!is_polkit_agent_cmdline("/usr/bin/niri --session"));
         assert!(!is_polkit_agent_cmdline(""));
+    }
+
+    #[test]
+    fn run_child_streaming_kills_hung_process_group_before_timeout() {
+        let child = Command::new("sh")
+            .args(["-c", "sleep 30 & wait"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .expect("spawn test child");
+        let started = Instant::now();
+        let err = run_child_streaming(child, Duration::from_millis(150), |_| {})
+            .expect_err("must time out");
+        assert!(matches!(err, ExecError::Failed(ref m) if m.contains("timed out")));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout path must not block on child stdout/stderr or reaping"
+        );
+    }
+
+    #[test]
+    fn run_child_streaming_does_not_hang_when_grandchild_holds_pipes() {
+        let child = Command::new("sh")
+            .args(["-c", "sleep 5 &"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .expect("spawn test child");
+        let started = Instant::now();
+        let (status, _, _) =
+            run_child_streaming(child, Duration::from_secs(5), |_| {}).expect("child exits");
+        assert!(status.success());
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "exited child with pipe-holding grandchild must not block on thread joins"
+        );
     }
 }

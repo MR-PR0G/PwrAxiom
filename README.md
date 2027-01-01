@@ -4,14 +4,14 @@
 
 Stop juggling `cpupower`, `powerprofilesctl`, `nvidia-smi`, `powertop`, `iw`, and brittle scripts. **Power Axiom** puts CPU limits, Intel/AMD power caps, undervolting, GPU telemetry, battery thresholds, safe memory cleanup, and automatic per-app performance switching into one fast **Rust + GTK4** window — plus a headless `--daemon` (`Axiom Guardian`) and CLI.
 
-![Version](https://img.shields.io/badge/Version-0.6.0-0a84ff.svg)
+![Version](https://img.shields.io/badge/Version-0.6.1-0a84ff.svg)
 ![Platform](https://img.shields.io/badge/Platform-Linux%20x86__64-lightgrey.svg)
 ![GTK](https://img.shields.io/badge/GUI-GTK4-green.svg)
 ![Rust](https://img.shields.io/badge/Language-Rust-orange.svg)
 ![License](https://img.shields.io/badge/License-MIT-blue.svg)
 
 <p align="center">
-  <img src="Demos/dashboard.png" alt="Power Axiom v0.6.0 Dashboard" width="90%">
+  <img src="Demos/dashboard.png" alt="Power Axiom Dashboard" width="90%">
 </p>
 
 ---
@@ -37,10 +37,10 @@ curl -fsSL https://raw.githubusercontent.com/MR-PR0G/PwrAxiom/main/install.sh | 
 ## 🔥 Why Install Power Axiom?
 
 - **Real Hardware Control, Not Placeholders** — detects `intel_pstate`, `amd-pstate-epp`, `acpi-cpufreq`, Intel iGPU, NVIDIA (`nvidia-smi`/NVML), AMD DPM, RAPL PL1/PL2, battery charge limits (`charge_control_end_threshold` & Lenovo `conservation_mode`), and reads back every applied value (`pwraxiom --verify`).
-- **Safe by Default** — saves a baseline snapshot before your first tweak with one-click restore; bounds undervolting to `-70..0 mV` with BIOS/Plundervolt lock detection; never parks `cpu0`; detects competing daemons (`power-profiles-daemon`, `tlp`, `tuned`, `auto-cpufreq`, `system76-power`) and warns instead of fighting them silently.
-- **Zero-Freeze Memory Optimizer** — runs clean cache reclaim at idle priority (`ionice -c3 nice -n 19`) with dirty-write guards and strict timeouts. Never calls global `sync`, `swapoff -a`, or `compact_memory` (which can stall FUSE/network/Btrfs desktops).
+- **Safe by Default** — saves a baseline snapshot before your first tweak with one-click restore (including CPU online state, USB power, per-disk I/O schedulers, RAPL and more); bounds undervolting to `-70..0 mV` with BIOS/Plundervolt lock detection; never parks `cpu0`; detects competing daemons (`power-profiles-daemon`, `tlp`, `tuned`, `tuned-ppd`, `auto-cpufreq`, `system76-power`, `cpupower`, `laptop-mode`, `nvidia-powerd`, `thermald`) and blocks partial applies with a one-click **Stop & Apply** action instead of fighting them silently.
+- **Zero-Freeze Memory Optimizer** — runs clean cache reclaim at idle priority (`ionice -c3 nice -n 19`) with dirty-write guards and strict timeouts. Never calls global `sync`, `swapoff -a`, or `compact_memory` (which can stall FUSE/network/Btrfs desktops); Deep Clean refuses Btrfs/FUSE/network/overlay/ZFS mounts and high memory pressure with a clear safety message.
 - **Ultra-Light `Axiom Guardian` Daemon** — headless background service for automatic AC/Battery switching, low-battery saver, per-app performance boost, thermal/resource alerts (with day-grouped history and safe Stop/Force Kill), and zero GTK4 overhead.
-- **Modern Bento / Material 3 UI** — deep dark & frosted light themes, 1 Hz live telemetry with smooth analog interpolation, 5-button 3D dock (`Ultra Save | Save | Balanced | Performance | Custom`), 3 equal zero-scroll `Custom Setup` tabs, inline 2-column Settings, system tray menu, and full `Presets` support (*Silent Coding*, *Gaming*, *Long Travel*).
+- **Modern Bento / Material 3 UI** — deep dark & frosted light themes, 1 Hz live telemetry with smooth analog interpolation, 5-button 3D dock (`Ultra Save | Save | Balanced | Performance | Custom`), 3 equal zero-scroll `Custom Setup` tabs, inline 2-column Settings, system tray Quick Profile menu (all 5 profiles including Custom), and full `Presets` support (*Silent Coding*, *Gaming*, *Long Travel*).
 
 ---
 
@@ -76,15 +76,15 @@ systemctl --user enable --now pwraxiom-daemon.service
 
 ---
 
-## ✨ What's New in v0.6.0
+## ✨ What's New in v0.6.1
 
-- Compact Bento / Material 3 dark & light redesign with deeper OLED graphite palette, rounded vertical CPU core bars, feathered power sparkline, GPU `PWR · VRAM · TEMP`, and Memory `Cache · Swap` + mini bar.
-- Unified 5-button dock + zero-scroll **3×3 equal 3-tab `Custom Setup`** with locked window width and zero layout shift.
-- Inline 2-column Settings panel (`Appearance`, `Guardian`, `Diagnostics`) with smooth animated resize and round close (`×`) button.
-- 1 Hz polling with smooth analog interpolation and idle backoff.
-- FUSE/Btrfs-safe 2-stage Memory Optimizer (no global `sync`, no `swapoff -a`, no `compact_memory`).
-- Expanded competing daemon detection (`power-profiles-daemon`, `tuned`, `tlp`, `auto-cpufreq`, `system76-power`).
-- Unified compact popup dialogs with full light-theme support and improved cross-distro `installer.sh`.
+- **Stop & Apply for conflicting services** — when `power-profiles-daemon`, TLP, tuned, auto-cpufreq or another competing daemon is active, the conflict dialog now offers a one-click **Stop Service(s) & Apply** action that reuses the current sudo/Polkit authentication and retries the profile automatically.
+- **Complete all-profile control** — CPU core caps are restored when leaving Custom/Ultra Save, Custom-only settings are reset on every other profile, and EPP/Turbo/RAPL/GPU/USB/battery/I/O settings are applied or verified consistently.
+- **Transactional apply and safer baseline** — failed or mismatched steps never mark a profile active; reapply state is cleaned up on failure; baseline restore now covers online CPU state, USB power/control, both EPB sysfs paths, and per-disk I/O schedulers.
+- **Memory Boost Stage 2 safety** — Deep Clean refuses Btrfs/FUSE/network/overlay/ZFS mounts and high memory pressure with a clear message instead of hanging; helper never calls `sync` or `drop_caches=3`.
+- **Hardened execution** — strict timeouts, process-group kill, non-blocking output pipes, batched service probes, validated shell inputs, and offline-CPU handling in the privileged helper.
+- **Tray Quick Profile menu** — left click shows/hides the window; right click opens the menu with all five profiles, including **Custom Setup**.
+- **Release polish** — AppImage launcher runs as the desktop user, CLI version strings come from `Cargo.toml`, installer banners/version updated, and README artwork refreshed.
 
 ---
 

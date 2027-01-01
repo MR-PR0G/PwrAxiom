@@ -49,7 +49,7 @@ fn print_cli_status() -> ExitCode {
     let online = std::fs::read_to_string("/sys/devices/system/cpu/online")
         .unwrap_or_else(|_| "N/A".to_string());
 
-    println!("Power Axiom v0.5.2");
+    println!("Power Axiom v{}", env!("CARGO_PKG_VERSION"));
     println!("  Profile  : {:?}", profile);
     println!(
         "  CPU      : {} ({} cores, online: {})",
@@ -168,6 +168,14 @@ fn run_cli_profile(name: &str) -> ExitCode {
             eprintln!("Error: {}\nTip: run with `sudo pwraxiom --profile {}`.", msg, name);
             ExitCode::FAILURE
         }
+        Err(backend::ApplyError::Conflict { message, .. }) => {
+            backend::error_log::record(
+                "Apply",
+                &format!("Apply {:?} profile conflict: {}", profile, message),
+            );
+            eprintln!("Error: {}", message);
+            ExitCode::FAILURE
+        }
         Err(backend::ApplyError::Failed(msg)) => {
             backend::error_log::record(
                 "Apply",
@@ -183,10 +191,14 @@ fn run_cli_verify() -> ExitCode {
     let hw = backend::HardwareManager::new();
     let caps = hw.probe();
     let (profile, custom) = if backend::executor::is_root() {
-        if let Some(state) = config::load_system_reapply_state() {
-            (state.profile, state.custom)
-        } else {
-            (config::load_profile(), config::load_custom_config())
+        match config::load_system_reapply_state() {
+            Some(state) => (state.profile, state.custom),
+            None => {
+                eprintln!(
+                    "No saved reapply state found. Run `pwraxiom --verify` as your desktop user to verify your profile."
+                );
+                return ExitCode::FAILURE;
+            }
         }
     } else {
         (config::load_profile(), config::load_custom_config())
@@ -316,22 +328,19 @@ fn run_msr_undervolt(mv: i32) -> ExitCode {
 fn run_reapply() -> ExitCode {
     let hw = backend::HardwareManager::new();
     let (profile, custom) = if backend::executor::is_root() {
-        if let Some(state) = config::load_system_reapply_state() {
-            (state.profile, state.custom)
-        } else {
-            (config::load_profile(), config::load_custom_config())
+        match config::load_system_reapply_state() {
+            Some(state) => (state.profile, state.custom),
+            None => {
+                println!("[pwraxiom-reapply] No saved reapply state; nothing to do.");
+                return ExitCode::SUCCESS;
+            }
         }
     } else {
         (config::load_profile(), config::load_custom_config())
     };
     if profile == backend::Profile::Custom && custom.undervolt_mv < 0 {
         for candidate in ["/sbin/modprobe", "/usr/sbin/modprobe", "modprobe"] {
-            if std::process::Command::new(candidate)
-                .arg("msr")
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-            {
+            if backend::executor::execute_command(candidate, &["msr"]).is_ok() {
                 break;
             }
         }
@@ -343,10 +352,17 @@ fn run_reapply() -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(backend::ApplyError::NeedsSudoPassword(msg)) => {
+            backend::error_log::record("Reapply", &msg);
             eprintln!("[pwraxiom-reapply] Error: {} (run as root)", msg);
             ExitCode::FAILURE
         }
+        Err(backend::ApplyError::Conflict { message, .. }) => {
+            backend::error_log::record("Reapply", &message);
+            eprintln!("[pwraxiom-reapply] Error: {}", message);
+            ExitCode::FAILURE
+        }
         Err(backend::ApplyError::Failed(msg)) => {
+            backend::error_log::record("Reapply", &msg);
             eprintln!("[pwraxiom-reapply] Error: {}", msg);
             ExitCode::FAILURE
         }
@@ -354,7 +370,10 @@ fn run_reapply() -> ExitCode {
 }
 
 fn print_help() {
-    println!("Power Axiom v0.5.2 — Linux Power Management & Monitoring");
+    println!(
+        "Power Axiom v{} — Linux Power Management & Monitoring",
+        env!("CARGO_PKG_VERSION")
+    );
     println!();
     println!("Usage:");
     println!("  pwraxiom                    Launch the GTK4 graphical interface");
@@ -421,17 +440,25 @@ fn run_daemon() -> ExitCode {
         thermal.set_threshold(auto.guardian_temp_c as f64);
         let bat = backend::battery::read_battery_info();
 
-        if !caps.has_powerprofilesctl
+        let ppd_running = caps
+            .active_daemons
+            .iter()
+            .any(|d| d == "power-profiles-daemon");
+        if (!caps.has_powerprofilesctl || !ppd_running)
             && !warned_no_ppd
             && (auto.auto_battery_enabled || auto.per_app_enabled)
         {
-            let msg = "powerprofilesctl not found; automatic profile switching and per-app boost are disabled.";
+            let msg = if !caps.has_powerprofilesctl {
+                "powerprofilesctl not found; automatic profile switching and per-app boost are disabled."
+            } else {
+                "power-profiles-daemon is not running; automatic PPD switching and per-app boost are disabled."
+            };
             eprintln!("[pwraxiom-daemon] {}", msg);
             backend::error_log::record("Daemon", msg);
             warned_no_ppd = true;
         }
 
-        if caps.has_powerprofilesctl {
+        if caps.has_powerprofilesctl && ppd_running {
             let auto_target = if auto.auto_battery_enabled && bat.present {
                 let pct = bat.capacity_pct.unwrap_or(100);
                 Some(if bat.on_ac {

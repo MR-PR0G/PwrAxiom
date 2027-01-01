@@ -343,7 +343,7 @@ fn open_confirm_profile_dialog(
         pwd_entry.set_text("");
         let pwd_opt = if pwd.is_empty() { None } else { Some(pwd) };
         dialog.close();
-        apply_profile_async(&parent_box, &target_btn, &profile_owned, target_enum, pwd_opt);
+        apply_profile_async(&parent_box, &target_btn, &profile_owned, target_enum, pwd_opt, None);
     }));
 
     pwd_entry.connect_activate(clone!(@weak apply_btn => move |_| {
@@ -365,6 +365,7 @@ fn open_sudo_fallback_dialog(
     profile_name: &str,
     target_enum: Profile,
     reason: &str,
+    stop_services: Option<Vec<String>>,
 ) {
     let root_win_opt = parent_box.root().and_then(|r| r.downcast::<Window>().ok());
     let dialog = Window::builder()
@@ -425,7 +426,7 @@ fn open_sudo_fallback_dialog(
         }
         pwd_entry.set_text("");
         dialog.close();
-        apply_profile_async(&parent_box, &target_btn, &profile_owned, target_enum, Some(pwd));
+        apply_profile_async(&parent_box, &target_btn, &profile_owned, target_enum, Some(pwd), stop_services.clone());
     }));
 
     pwd_entry.connect_activate(clone!(@weak apply_btn => move |_| {
@@ -442,15 +443,124 @@ fn open_sudo_fallback_dialog(
     dialog.present();
 }
 
+fn open_conflict_dialog(
+    parent_box: &Box,
+    target_btn: &Button,
+    profile_name: &str,
+    target_enum: Profile,
+    services: Vec<String>,
+    message: &str,
+    sudo_password: Option<String>,
+) {
+    let root_win_opt = parent_box.root().and_then(|r| r.downcast::<Window>().ok());
+    let dialog = Window::builder()
+        .title("Conflicting Service Detected")
+        .modal(true)
+        .default_width(480)
+        .default_height(320)
+        .resizable(false)
+        .build();
+    dialog.add_css_class("auth-win");
+    if config::load_theme_mode() == "light" {
+        dialog.add_css_class("light-theme");
+    }
+    if let Some(ref root_win) = root_win_opt {
+        dialog.set_transient_for(Some(root_win));
+    }
+
+    let vbox = Box::new(Orientation::Vertical, 14);
+    vbox.set_margin_top(24);
+    vbox.set_margin_bottom(24);
+    vbox.set_margin_start(24);
+    vbox.set_margin_end(24);
+
+    let title_lbl = Label::builder()
+        .label("Conflicting Service Detected")
+        .css_classes(["auth-title"])
+        .halign(Align::Center)
+        .build();
+    let desc_lbl = Label::builder()
+        .label(message)
+        .css_classes(["auth-desc"])
+        .wrap(true)
+        .justify(gtk4::Justification::Left)
+        .halign(Align::Start)
+        .build();
+
+    let scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(PolicyType::Never)
+        .vscrollbar_policy(PolicyType::External)
+        .vexpand(true)
+        .css_classes(["hidden-scroll"])
+        .child(&desc_lbl)
+        .build();
+
+    let scroll_overlay = Overlay::new();
+    scroll_overlay.set_vexpand(true);
+    scroll_overlay.set_child(Some(&scroll));
+    let fade = Box::new(Orientation::Vertical, 0);
+    fade.add_css_class("scroll-fade-bottom");
+    fade.set_height_request(28);
+    fade.set_valign(Align::End);
+    fade.set_can_target(false);
+    scroll_overlay.add_overlay(&fade);
+
+    let note_lbl = Label::builder()
+        .label("Press Stop & Apply to disable and stop the listed service(s), then retry this profile automatically.")
+        .css_classes(["auth-sub"])
+        .wrap(true)
+        .justify(gtk4::Justification::Center)
+        .halign(Align::Center)
+        .build();
+
+    let btn_row = Box::new(Orientation::Horizontal, 12);
+    btn_row.set_halign(Align::Center);
+    let close_btn = Button::with_label("Close");
+    close_btn.add_css_class("git-btn");
+    close_btn.connect_clicked(clone!(@weak dialog => move |_| dialog.close()));
+
+    let stop_label = if services.len() == 1 {
+        "Stop Service & Apply"
+    } else {
+        "Stop Services & Apply"
+    };
+    let stop_btn = Button::with_label(stop_label);
+    stop_btn.add_css_class("boost-btn-style");
+    let profile_owned = profile_name.to_string();
+    stop_btn.connect_clicked(clone!(@weak dialog, @weak parent_box, @strong target_btn => move |_| {
+        dialog.close();
+        apply_profile_async(
+            &parent_box,
+            &target_btn,
+            &profile_owned,
+            target_enum,
+            sudo_password.clone(),
+            Some(services.clone()),
+        );
+    }));
+
+    btn_row.append(&close_btn);
+    btn_row.append(&stop_btn);
+    vbox.append(&title_lbl);
+    vbox.append(&scroll_overlay);
+    vbox.append(&note_lbl);
+    vbox.append(&btn_row);
+    dialog.set_child(Some(&vbox));
+    dialog.present();
+}
+
 fn apply_profile_async(
     parent_box: &Box,
     target_btn: &Button,
     profile_name: &str,
     target_enum: Profile,
     sudo_password: Option<String>,
+    stop_services: Option<Vec<String>>,
 ) {
     let root_win_opt = parent_box.root().and_then(|r| r.downcast::<Window>().ok());
     let root_win_weak = root_win_opt.as_ref().map(|w| w.downgrade());
+    let sudo_password_for_ui = sudo_password.clone();
+    let stop_services_for_ui = stop_services.clone();
 
     let dialog = Window::builder()
         .title(format!("Applying {}", profile_name))
@@ -516,19 +626,30 @@ fn apply_profile_async(
     std::thread::spawn(move || {
         let hw = crate::backend::HardwareManager::new();
         let tx_prog = tx.clone();
-        let res = crate::backend::profiles::ProfileRegistry::apply_with_progress(
-            target_enum,
-            &hw,
-            &custom_cfg,
-            sudo_password.as_deref(),
-            |done, total, label| {
-                let _ = tx_prog.send(ApplyEvent::Progress {
-                    done,
-                    total,
-                    label: label.to_string(),
-                });
-            },
-        );
+        let mut progress = move |done: usize, total: usize, label: &str| {
+            let _ = tx_prog.send(ApplyEvent::Progress {
+                done,
+                total,
+                label: label.to_string(),
+            });
+        };
+        let res = match stop_services.as_deref() {
+            Some(services) => crate::backend::profiles::ProfileRegistry::apply_with_progress_stopping(
+                target_enum,
+                &hw,
+                &custom_cfg,
+                sudo_password.as_deref(),
+                services,
+                &mut progress,
+            ),
+            None => crate::backend::profiles::ProfileRegistry::apply_with_progress(
+                target_enum,
+                &hw,
+                &custom_cfg,
+                sudo_password.as_deref(),
+                &mut progress,
+            ),
+        };
         drop(sudo_password);
         let _ = tx.send(ApplyEvent::Done(res));
     });
@@ -565,7 +686,27 @@ fn apply_profile_async(
                     }
                     Ok(ApplyEvent::Done(Err(ApplyError::NeedsSudoPassword(reason)))) => {
                         dialog.close();
-                        open_sudo_fallback_dialog(&parent_box, &target_btn, &profile_owned, target_enum, &reason);
+                        open_sudo_fallback_dialog(
+                            &parent_box,
+                            &target_btn,
+                            &profile_owned,
+                            target_enum,
+                            &reason,
+                            stop_services_for_ui.clone(),
+                        );
+                        return glib::ControlFlow::Break;
+                    }
+                    Ok(ApplyEvent::Done(Err(ApplyError::Conflict { services, message }))) => {
+                        dialog.close();
+                        open_conflict_dialog(
+                            &parent_box,
+                            &target_btn,
+                            &profile_owned,
+                            target_enum,
+                            services,
+                            &message,
+                            sudo_password_for_ui.clone(),
+                        );
                         return glib::ControlFlow::Break;
                     }
                     Ok(ApplyEvent::Done(Err(ApplyError::Failed(err_msg)))) => {

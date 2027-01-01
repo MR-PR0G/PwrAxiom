@@ -375,6 +375,13 @@ fn start_restore_async(
                                     &msg,
                                 );
                             }
+                            Err(ApplyError::Conflict { message, .. }) => {
+                                (*dialog_fn)(
+                                    parent_win.as_ref(),
+                                    "Conflicting Service",
+                                    &message,
+                                );
+                            }
                             Err(ApplyError::Failed(msg)) => {
                                 let lower = msg.to_ascii_lowercase();
                                 if lower.contains("timed out")
@@ -1328,7 +1335,7 @@ fn build_settings_content(
         daemon_card.append(
             &Label::builder()
                 .label(format!(
-                    "System power daemon active ({}). It may overwrite manual CPU/Turbo/EPP changes; Power Axiom verifies settings after apply.",
+                    "System power daemon active ({}). Power Axiom blocks conflicting profile applies; use Stop & Apply in the conflict dialog to disable it and retry.",
                     detected_daemons
                 ))
                 .css_classes(["ppd-warning"])

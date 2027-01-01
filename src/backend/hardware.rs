@@ -1,11 +1,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::OnceLock;
 
 #[derive(Debug, Clone, Default)]
 pub struct HardwareCapabilities {
     pub cpu_count: usize,
+    pub cpu_ids: Vec<usize>,
     pub scaling_driver: Option<String>,
     pub available_governors: Vec<String>,
     pub available_epp: Vec<String>,
@@ -68,7 +68,8 @@ impl HardwareManager {
     }
 
     pub fn probe(&self) -> HardwareCapabilities {
-        let cpu_count = self.cpu_count();
+        let cpu_ids = cpu_sysfs_ids();
+        let cpu_count = cpu_ids.len().max(1);
         let scaling_driver = read_trimmed("/sys/devices/system/cpu/cpu0/cpufreq/scaling_driver");
         let available_governors = read_trimmed(
             "/sys/devices/system/cpu/cpu0/cpufreq/scaling_available_governors",
@@ -97,8 +98,16 @@ impl HardwareManager {
         } else {
             (None, None)
         };
-        let rapl_pl1_max_w = find_rapl_pl1_max_w();
-        let rapl_pl2_max_w = find_rapl_pl2_max_w();
+        let mut rapl_pl1_max_w = find_rapl_pl1_max_w();
+        let mut rapl_pl2_max_w = find_rapl_pl2_max_w();
+        if let Some(baseline) = crate::backend::snapshot::load() {
+            if let Some(w) = baseline.rapl_pl1_w {
+                rapl_pl1_max_w = Some(rapl_pl1_max_w.map_or(w, |m| m.max(w)));
+            }
+            if let Some(w) = baseline.rapl_pl2_w {
+                rapl_pl2_max_w = Some(rapl_pl2_max_w.map_or(w, |m| m.max(w)));
+            }
+        }
         let has_charge_threshold = find_charge_control_end_threshold().is_some();
         let has_conservation = find_conservation_mode().is_some();
         let vendor = detect_cpu_vendor();
@@ -115,6 +124,7 @@ impl HardwareManager {
 
         HardwareCapabilities {
             cpu_count,
+            cpu_ids,
             scaling_driver,
             available_governors,
             available_epp,
@@ -173,16 +183,7 @@ impl HardwareManager {
     }
 
     pub fn cpu_count(&self) -> usize {
-        if let Some(possible) = read_trimmed("/sys/devices/system/cpu/possible") {
-            if let Some(n) = parse_cpu_range_count(&possible) {
-                return n;
-            }
-        }
-        let mut count = 0;
-        while Path::new(&format!("/sys/devices/system/cpu/cpu{}", count)).exists() {
-            count += 1;
-        }
-        count.max(1)
+        cpu_sysfs_ids().len().max(1)
     }
 
     pub fn has_intel_pstate(&self) -> bool {
@@ -227,6 +228,56 @@ impl Default for HardwareManager {
     fn default() -> Self {
         Self::new()
     }
+}
+
+fn cpu_sysfs_ids() -> Vec<usize> {
+    let mut ids: Vec<usize> = Vec::new();
+    if let Ok(entries) = fs::read_dir("/sys/devices/system/cpu") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if let Some(rest) = name.strip_prefix("cpu") {
+                if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
+                    if let Ok(id) = rest.parse::<usize>() {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        ids.push(0);
+    }
+    ids
+}
+
+/// Returns all CPU ids present in sysfs (including offline CPUs).
+pub fn cpu_sysfs_ids_public() -> Vec<usize> {
+    cpu_sysfs_ids()
+}
+
+/// Returns the ids of CPUs that are currently online.
+pub fn online_cpu_ids() -> Vec<usize> {
+    cpu_sysfs_ids()
+        .into_iter()
+        .filter(|id| is_cpu_online(*id))
+        .collect()
+}
+
+/// Returns whether a CPU is currently online according to sysfs. CPU 0 has no
+/// online file and is always online.
+pub fn is_cpu_online(cpu_id: usize) -> bool {
+    let online_path = format!("/sys/devices/system/cpu/cpu{}/online", cpu_id);
+    let online = Path::new(&online_path);
+    if !online.exists() {
+        return cpu_id == 0
+            || Path::new(&format!("/sys/devices/system/cpu/cpu{}", cpu_id)).exists();
+    }
+    fs::read_to_string(online)
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false)
 }
 
 fn read_trimmed(path: &str) -> Option<String> {
@@ -341,20 +392,21 @@ fn find_intel_gpu_freq_bounds() -> (Option<u32>, Option<u32>) {
 }
 
 fn find_nvidia_power_bounds() -> (Option<u32>, Option<u32>) {
-    let out = Command::new("nvidia-smi")
-        .args(["--query-gpu=power.min_limit,power.max_limit", "--format=csv,noheader,nounits"])
-        .output();
-    if let Ok(o) = out {
-        if o.status.success() {
-            let line = String::from_utf8_lossy(&o.stdout);
-            if let Some(first) = line.lines().next() {
-                let mut parts = first.split(',').map(|s| s.trim());
-                let min_w = parts.next().and_then(|s| s.parse::<f64>().ok()).map(|v| v.ceil() as u32);
-                let max_w = parts.next().and_then(|s| s.parse::<f64>().ok()).map(|v| v.floor() as u32);
-                if let (Some(mn), Some(mx)) = (min_w, max_w) {
-                    if mn > 0 && mx >= mn {
-                        return (Some(mn), Some(mx));
-                    }
+    let out = crate::backend::executor::execute_command(
+        "nvidia-smi",
+        &[
+            "--query-gpu=power.min_limit,power.max_limit",
+            "--format=csv,noheader,nounits",
+        ],
+    );
+    if let Ok(text) = out {
+        if let Some(first) = text.lines().next() {
+            let mut parts = first.split(',').map(|s| s.trim());
+            let min_w = parts.next().and_then(|s| s.parse::<f64>().ok()).map(|v| v.ceil() as u32);
+            let max_w = parts.next().and_then(|s| s.parse::<f64>().ok()).map(|v| v.floor() as u32);
+            if let (Some(mn), Some(mx)) = (min_w, max_w) {
+                if mn > 0 && mx >= mn {
+                    return (Some(mn), Some(mx));
                 }
             }
         }
@@ -417,10 +469,12 @@ fn find_rapl_pl1_max_w() -> Option<u32> {
         let max_uw = fs::read_to_string(&max_p)
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
             .or_else(|| {
                 fs::read_to_string(&pl1)
                     .ok()
                     .and_then(|s| s.trim().parse::<u64>().ok())
+                    .filter(|&v| v > 0)
             });
         if let Some(uw) = max_uw {
             let w = (uw / 1_000_000) as u32;
@@ -514,14 +568,11 @@ fn parse_nvidia_detailed_power_limit(output: &str) -> Option<u32> {
 /// Some drivers return `[N/A]` for `--query-gpu=power.limit`; fall back to
 /// parsing `nvidia-smi -q -d POWER` in that case.
 pub fn current_nvidia_power_limit_w() -> Option<u32> {
-    let out = Command::new("nvidia-smi")
-        .args(["--query-gpu=power.limit", "--format=csv,noheader,nounits"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let text = crate::backend::executor::execute_command(
+        "nvidia-smi",
+        &["--query-gpu=power.limit", "--format=csv,noheader,nounits"],
+    )
+    .ok()?;
     if let Some(w) = text
         .lines()
         .next()
@@ -530,14 +581,9 @@ pub fn current_nvidia_power_limit_w() -> Option<u32> {
     {
         return Some(w);
     }
-    let detailed = Command::new("nvidia-smi")
-        .args(["-q", "-d", "POWER"])
-        .output()
+    let detailed = crate::backend::executor::execute_command("nvidia-smi", &["-q", "-d", "POWER"])
         .ok()?;
-    if !detailed.status.success() {
-        return None;
-    }
-    parse_nvidia_detailed_power_limit(&String::from_utf8_lossy(&detailed.stdout))
+    parse_nvidia_detailed_power_limit(&detailed)
 }
 
 fn has_amd_gpu_dpm() -> bool {
@@ -614,6 +660,7 @@ fn has_intel_epb() -> bool {
 }
 
 fn find_io_schedulers() -> Vec<String> {
+    let mut common: Option<Vec<String>> = None;
     if let Ok(entries) = fs::read_dir("/sys/block") {
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -626,19 +673,33 @@ fn find_io_schedulers() -> Vec<String> {
                 let raw = raw.trim();
                 if raw.contains('[') && raw.contains(']') {
                     let parsed = parse_aspm_policies(raw);
-                    if !parsed.is_empty() {
-                        return parsed;
+                    if parsed.is_empty() {
+                        continue;
                     }
+                    common = Some(match common {
+                        None => parsed,
+                        Some(existing) => existing
+                            .into_iter()
+                            .filter(|sched| parsed.iter().any(|p| p == sched))
+                            .collect(),
+                    });
                 }
             }
         }
     }
-    Vec::new()
+    common.unwrap_or_default()
 }
 
 fn command_exists(name: &str) -> bool {
     if name.contains('/') {
         return Path::new(name).is_file();
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            if dir.join(name).is_file() {
+                return true;
+            }
+        }
     }
     for dir in [
         "/usr/local/bin",
@@ -652,13 +713,7 @@ fn command_exists(name: &str) -> bool {
             return true;
         }
     }
-    Command::new("which")
-        .arg(name)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    false
 }
 
 /// Resolves `iw` even when the desktop user's PATH omits /usr/sbin and /sbin.
@@ -719,32 +774,52 @@ pub fn read_intel_pstate_toggle(file: &str) -> Option<bool> {
 }
 
 fn detect_vm() -> bool {
-    if let Ok(out) = Command::new("systemd-detect-virt").arg("-q").status() {
-        return out.success();
+    crate::backend::executor::execute_command("systemd-detect-virt", &[]).is_ok()
+}
+
+fn parse_active_power_daemons(
+    output: &str,
+    candidates: &[(&str, &str)],
+) -> Vec<String> {
+    let mut active = Vec::new();
+    let mut current_unit = String::new();
+    for line in output.lines() {
+        if let Some(id) = line.strip_prefix("Id=") {
+            current_unit = id.trim().trim_end_matches(".service").to_string();
+        } else if let Some(state) = line.strip_prefix("ActiveState=") {
+            if state.trim() == "active" {
+                if let Some((_, label)) = candidates
+                    .iter()
+                    .find(|(unit, _)| *unit == current_unit.as_str())
+                {
+                    active.push((*label).to_string());
+                }
+            }
+        }
     }
-    false
+    active
 }
 
 fn detect_active_power_daemons() -> Vec<String> {
     let candidates = [
         ("power-profiles-daemon", "power-profiles-daemon"),
         ("tuned", "tuned"),
+        ("tuned-ppd", "tuned-ppd"),
         ("tlp", "tlp"),
         ("auto-cpufreq", "auto-cpufreq"),
+        ("snap.auto-cpufreq.daemon", "auto-cpufreq (snap)"),
         ("system76-power", "system76-power"),
+        ("cpupower", "cpupower"),
+        ("laptop-mode", "laptop-mode-tools"),
+        ("nvidia-powerd", "nvidia-powerd"),
+        ("thermald", "thermald"),
     ];
-    let mut active = Vec::new();
-    for (unit, label) in candidates {
-        if let Ok(status) = Command::new("systemctl")
-            .args(["is-active", "--quiet", unit])
-            .status()
-        {
-            if status.success() {
-                active.push(label.to_string());
-            }
-        }
-    }
-    active
+    let mut args = vec!["show", "-p", "Id", "-p", "ActiveState"];
+    args.extend(candidates.iter().map(|(unit, _)| *unit));
+    let Ok(out) = crate::backend::executor::execute_command("systemctl", &args) else {
+        return Vec::new();
+    };
+    parse_active_power_daemons(&out, &candidates)
 }
 
 #[cfg(test)]
@@ -782,5 +857,20 @@ mod tests {
         assert_eq!(parse_nvidia_detailed_power_limit(sample), Some(38));
         assert_eq!(parse_nvidia_detailed_power_limit("Current Power Limit : N/A"), None);
         assert_eq!(parse_nvidia_detailed_power_limit(""), None);
+    }
+
+    #[test]
+    fn parses_batched_systemctl_active_states() {
+        let candidates = [
+            ("power-profiles-daemon", "power-profiles-daemon"),
+            ("tlp", "tlp"),
+            ("snap.auto-cpufreq.daemon", "auto-cpufreq (snap)"),
+            ("thermald", "thermald"),
+        ];
+        let output = "Id=power-profiles-daemon.service\nActiveState=active\n\nId=tlp.service\nActiveState=inactive\n\nId=snap.auto-cpufreq.daemon.service\nActiveState=active\n\nId=thermald.service\nActiveState=inactive\n";
+        assert_eq!(
+            parse_active_power_daemons(output, &candidates),
+            vec!["power-profiles-daemon".to_string(), "auto-cpufreq (snap)".to_string()]
+        );
     }
 }

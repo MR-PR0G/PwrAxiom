@@ -134,6 +134,7 @@ const MENU_ID_ULTRA: i32 = 10;
 const MENU_ID_SAVE: i32 = 11;
 const MENU_ID_BALANCED: i32 = 12;
 const MENU_ID_PERFORMANCE: i32 = 13;
+const MENU_ID_CUSTOM: i32 = 14;
 
 #[derive(Debug, Clone, Copy)]
 pub enum TrayCommand {
@@ -274,7 +275,7 @@ fn sni_properties() -> PropMap {
             String::new(),
             IconPixmap::new(),
             "Power Axiom".to_string(),
-            "Power profiles & system monitoring".to_string(),
+            "Right-click for Quick Profile • Left-click to show/hide".to_string(),
         )) as Box<dyn RefArg>),
     );
     props.insert("ItemIsMenu".to_string(), v_bool(false));
@@ -303,6 +304,7 @@ fn profile_for_menu_id(id: i32) -> Option<Profile> {
         MENU_ID_SAVE => Some(Profile::Save),
         MENU_ID_BALANCED => Some(Profile::Balanced),
         MENU_ID_PERFORMANCE => Some(Profile::Performance),
+        MENU_ID_CUSTOM => Some(Profile::Custom),
         _ => None,
     }
 }
@@ -394,6 +396,7 @@ fn item_children(id: i32) -> Vec<i32> {
             MENU_ID_SAVE,
             MENU_ID_BALANCED,
             MENU_ID_PERFORMANCE,
+            MENU_ID_CUSTOM,
         ],
         _ => Vec::new(),
     }
@@ -689,4 +692,41 @@ fn run_dbus_service(tx: Sender<TrayCommand>) -> Result<(), dbus::Error> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_profile_menu_exposes_every_profile_including_custom() {
+        let ids = item_children(MENU_ID_PROFILES);
+        assert_eq!(
+            ids,
+            vec![
+                MENU_ID_ULTRA,
+                MENU_ID_SAVE,
+                MENU_ID_BALANCED,
+                MENU_ID_PERFORMANCE,
+                MENU_ID_CUSTOM,
+            ]
+        );
+        let expected = [
+            (MENU_ID_ULTRA, Profile::UltraSave),
+            (MENU_ID_SAVE, Profile::Save),
+            (MENU_ID_BALANCED, Profile::Balanced),
+            (MENU_ID_PERFORMANCE, Profile::Performance),
+            (MENU_ID_CUSTOM, Profile::Custom),
+        ];
+        for (id, profile) in expected {
+            assert_eq!(profile_for_menu_id(id), Some(profile));
+            match command_for_menu_id(id) {
+                Some(TrayCommand::SelectProfile(p)) => assert_eq!(p, profile),
+                _ => panic!("profile menu id {} has no SelectProfile command", id),
+            }
+            assert!(item_props(id, profile).is_some());
+            assert!(all_menu_ids().contains(&id));
+        }
+        assert_eq!(profile_menu_label(Profile::Custom), "Custom Setup");
+    }
 }
